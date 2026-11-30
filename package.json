@@ -4,9 +4,9 @@
   "type": "module",
   "workspaces": [
     "packages/editing",
-    "packages/stdlib",
     "packages/language",
-    "packages/compiler"
+    "packages/compiler",
+    "packages/stdlib"
   ],
   "scripts": {
     "build": "npm run build --workspaces --if-present",

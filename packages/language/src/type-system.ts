@@ -2,7 +2,7 @@ import { AstUtils, WorkspaceCache, type AstNode, type LangiumDocuments, type Ind
 import {
     EnumDecl,
     isBinaryExpression, isBinding, isBooleanLiteral, isCodingRule, isComponent, isDimensionLiteral, isElementDecl,
-    isEnumMember, isForVariable, isFunctionDecl, isIfExpression, isIndexAccess, isLetDecl, isListLiteral, isMemberAccess, isPointLiteral,
+    isEnumMember, isForVariable, isFunctionDecl, isMetadataDecl, isIfExpression, isIndexAccess, isLetDecl, isListLiteral, isMemberAccess, isPointLiteral,
     isNoneLiteral, isNumberLiteral, isParameter, isRangeExpression, isReference, isSetLiteral, isStateDecl,
     isStringLiteral, isUnaryExpression, isValueArgument, isHandler,
     type Argument, type BinaryExpression, type Callable, type Component, type DimensionLiteral, type Expression,
@@ -87,6 +87,34 @@ export function printType(t: Type): string {
         case 'empty': return 'Never';
         case 'any': return 'unbekannt';
     }
+}
+
+/** Plain words for the common types, accusative (what something needs) and nominative (what stands there). */
+const PLAIN: Readonly<Record<string, [string, string]>> = {
+    Text: ['einen Text', 'ein Text'],
+    Int: ['eine ganze Zahl', 'eine ganze Zahl'],
+    Rational: ['eine Zahl', 'eine Zahl'],
+    Bool: ['eine Bedingung (true oder false)', 'eine Bedingung'],
+    Content: ['einen Inhalt (Text, Zahl, Formel, Bild)', 'ein Inhalt'],
+    Point: ['einen Punkt wie (2 | 3)', 'ein Punkt'],
+    Size: ['eine Größe wie 6em', 'eine Größe'],
+    Duration: ['eine Dauer wie 30s', 'eine Dauer']
+};
+
+/**
+ * A type in plain words for messages, with the type itself in parentheses: „eine ganze Zahl (Int)“. `needs`: accusative
+ * („braucht einen Text“), otherwise nominative („hier steht ein Text“).
+ */
+export function plainType(t: Type, needs: boolean): string {
+    const inner = t.kind === 'optional' ? t.inner : t;
+    const words = (acc: string, nom: string) => needs ? acc : nom;
+    const plain = inner.kind === 'primitive' && PLAIN[inner.name] ? words(...PLAIN[inner.name])
+        : inner.kind === 'list' ? words('eine Liste [ … ]', 'eine Liste')
+        : inner.kind === 'set' ? words('eine Menge { … }', 'eine Menge')
+        : inner.kind === 'interval' ? words('einen Bereich wie 1 .. 5', 'ein Bereich')
+        : inner.kind === 'enum' ? words(`einen Wert von ${inner.decl.name}`, `ein Wert von ${inner.decl.name}`)
+        : undefined;
+    return plain ? `${plain} (${printType(t)})` : printType(t);
 }
 
 /** True if a value of type `source` may be used where `target` is expected. */
@@ -209,7 +237,7 @@ export function isRequired(p: Parameter): boolean {
 /** Matches a call's arguments to parameters: positional arguments first, then named ones. */
 export function matchArguments(ref: Reference): CallInfo | undefined {
     const callable = ref.target.ref;
-    if (!callable || !(isComponent(callable) || isElementDecl(callable) || isFunctionDecl(callable))) {
+    if (!callable || !(isComponent(callable) || isElementDecl(callable) || isFunctionDecl(callable) || isMetadataDecl(callable))) {
         return undefined;
     }
     const params = parametersOf(callable);
@@ -370,7 +398,7 @@ export class TypeSystem {
     inferTypeArguments(ref: Reference): Map<string, Type> {
         const subst = new Map<string, Type>();
         const info = matchArguments(ref);
-        if (!info || isComponent(info.callable) || info.callable.typeParameters.length === 0) return subst;
+        if (!info || !('typeParameters' in info.callable) || info.callable.typeParameters.length === 0) return subst;
         for (const { argument, parameter } of info.matches) {
             // Variadic (e.g. sum_score(a, b, …)): mixed types are intended and do not fix a type parameter
             if (parameter.variadic) continue;

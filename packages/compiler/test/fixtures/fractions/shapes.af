@@ -1,0 +1,28 @@
+// Kopien aus der Bibliothek geometry: Die Tests von language und compiler kommen ohne Bibliotheken aus.
+
+/**
+ * Markierung mit Beschriftung auf der x-Achse, z. B. auf einem Zahlenstrahl: for m in marks { Tick(at: m, label: m) }.
+ *
+ * @param at Stelle auf der x-Achse
+ * @param label Beschriftung darunter
+ */
+component Tick(at: Rational, label: Content? = none) {
+  dot(at: (at | 0), label: label, shape: notch)
+}
+
+/**
+ * Kreissektor `index` von `of` gleich großen Teilen, im Uhrzeigersinn ab oben; mit `tone` gefärbt. Zum Färben als Form
+ * eines Schalters: toggle(checked: i in shaded, label: "Teil " + i, …) { Sector(i, of: 8) }.
+ *
+ * @param index Nummer des Teils (ab 1, im Uhrzeigersinn ab oben)
+ * @param of Anzahl gleich großer Teile
+ * @param center Mittelpunkt
+ * @param radius Radius in Koordinaten
+ * @param tone Füllung; none = ungefüllt
+ */
+component Sector(index: Int, of: Int, center: Point? = (0 | 0), radius: Rational = 1, tone: Tone? = neutral) {
+  polygon(points: [center, arc(center, radius, from: slice_angle(index, of, 0), to: slice_angle(index, of, 12))], tone: tone)
+}
+
+/** Richtung (Grad) der Stelle k von 12 im Sektor `index` von `of` (im Uhrzeigersinn ab oben). */
+fn slice_angle(index: Int, of: Int, k: Int): Rational = 90 - 360 * (index - 1 + k / 12) / of

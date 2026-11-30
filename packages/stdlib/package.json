@@ -1,7 +1,7 @@
 {
   "name": "@answerfield/stdlib",
-  "version": "0.1.0",
-  "description": "Standard library of the answerfield language (std.af)",
+  "version": "0.2.0",
+  "description": "answerfield library std: response formats, control and markup; included in every document",
   "license": "0BSD",
   "type": "module",
   "files": [
@@ -17,9 +17,18 @@
     "./std.af": "./std.af",
     "./package.json": "./package.json"
   },
+  "answerfield": {
+    "library": "std",
+    "language": "^0.2.0",
+    "implicit": true
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node scripts/build.mjs && node --test \"test/*.test.mjs\""
+    "test": "node scripts/build.mjs && vitest run"
+  },
+  "devDependencies": {
+    "@answerfield/compiler": "0.2.0",
+    "vitest": "^5.0.5"
   },
   "repository": {
     "type": "git",

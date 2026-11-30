@@ -161,12 +161,22 @@ describe('Beschreibung für das Eigenschaftsformular', () => {
         const description = describeNode(env.services.Item, document, id(document, 'pick ='))!;
         expect(description).toMatchObject({ label: 'Choice', kind: 'component', binding: 'pick', removable: true });
         expect(description.doc).toContain('Einfach- oder Mehrfachauswahl');
-        // the response's coding comes last (see 'Bauen im Editor')
+        // the parameters are described at their fields, not in the description
+        expect(description.doc).not.toContain('@param');
+        expect(description.reference).toBe('https://answerfield.github.io/item-types#auswahl');
+        // the response's coding comes last (see 'Bauen im Editor'); help from the @param lines, as in the hover
         expect(description.params.filter(p => p.name !== PSEUDO.coding)).toEqual([
-            { name: 'label', label: 'label', type: 'Content?', required: false, value: { kind: 'text', value: 'Welche?' } },
-            { name: 'options', label: 'options', type: 'List<Content>', required: true, value: { kind: 'list', items: [{ kind: 'text', value: '2/5' }, { kind: 'text', value: '3/5' }] } },
-            { name: 'max', label: 'max', type: 'Int', required: false, default: '1' }
+            { name: 'label', label: 'label', type: 'Content?', required: false, doc: 'Frage über den Optionen; none, wenn sie schon im Text steht', value: { kind: 'text', value: 'Welche?' } },
+            { name: 'options', label: 'options', type: 'List<Content>', required: true, doc: expect.stringContaining('Optionen in angezeigter Reihenfolge'), value: { kind: 'list', items: [{ kind: 'text', value: '2/5' }, { kind: 'text', value: '3/5' }] } },
+            { name: 'max', label: 'max', type: 'Int', required: false, default: '1', doc: 'höchstens so viele Optionen wählbar (1 = Einfachauswahl)' }
         ]);
+    });
+
+    test('Feldhilfe zu einer Aufzählung nennt die Werte und was sie bedeuten', async () => {
+        const document = await load(`item f9 { words = MarkWords("Ich kam spät", label: "Verben") }`);
+        const look = describeNode(env.services.Item, document, id(document, 'words ='))!.params.find(p => p.name === 'look')!;
+        expect(look.doc).toMatch(/^Art der Markierung\n\n- `box`/);
+        expect(look.doc).toContain('- `strike`');
     });
 
     test('Atom mit Aufzählung, Ausdruck und Bruch', async () => {
@@ -188,10 +198,9 @@ describe('Palette, Kopie, Punkte, Listen, Tabellen', () => {
         const palette = paletteOf(env.services.Item);
         const group = (name: string) => palette.find(e => e.name === name)?.group;
         expect(group('Choice')).toBe('Aufgabentypen');
-        expect(group('Geoboard')).toBe('Aufgabentypen');
         expect(group('p')).toBe('Text und Aufbau');
+        expect(group('Play')).toBe('Ablauf und Medien');
         expect(group('polygon')).toBe('Ebene');
-        expect(group('segment')).toBe('Ebene');
         for (const absent of ['part', 'versions', 'variant', 'toggle', 'input', 'value']) expect(group(absent)).toBeUndefined();
         expect(palette[0].group).toBe('Aufgabentypen');
         expect(palette.find(e => e.name === 'Gap')).toMatchObject({ response: true, own: false });
@@ -262,9 +271,9 @@ describe('Palette, Kopie, Punkte, Listen, Tabellen', () => {
 
 
 describe('Bauen im Editor', () => {
-    test('leere Datei: neue Aufgabe mit Kodierung, neue Komponente', async () => {
+    test('leere Datei: neue Aufgabe mit dem ersten Aufgabentyp der Palette und Kodierung, neue Komponente', async () => {
         const item = await edit('', () => ({ kind: 'scaffold', what: 'item' }));
-        expect(item.text).toMatch(/^item a\d+ "Neue Aufgabe" \{\n  p "Aufgabentext"\n  antwort = Choice\(/);
+        expect(item.text).toMatch(/^item a\d+ "Neue Aufgabe" \{\n  p "Aufgabentext"\n  antwort = Choice\(label: "Frage", options: \["Antwort A", "Antwort B", "Antwort C"\]\)\n\}\n/);
         expect(item.text).toMatch(/\ncoding a\d+ \{\n  antwort: correct\(antwort == \{1\}\)\n\}\n$/);
         const component = await edit('// Bausteine\n', () => ({ kind: 'scaffold', what: 'component' }));
         expect(component.text).toMatch(/^\/\/ Bausteine\n\n\/\*\* Kurzbeschreibung: .*\*\/\ncomponent A\d+\(label: Content\): response Text \{/);
@@ -306,9 +315,10 @@ describe('Bauen im Editor', () => {
     test('Kodierung: Vorschläge je Option, anlegen, ändern, entfernen', async () => {
         const document = await load(QUIZ);
         const description = describeNode(env.services.Item, document, id(document, 'farbe ='))!;
-        const coding = description.params.find(p => p.name === PSEUDO.coding)!;
-        expect(coding.value).toBeUndefined();
-        expect(coding.suggestions?.slice(0, 2)).toEqual([
+        expect(description.params.some(p => p.name === PSEUDO.coding)).toBe(false);
+        const coding = description.coding!;
+        expect(coding.form).toBe('none');
+        expect(coding.suggestions.slice(0, 2)).toEqual([
             { value: 'correct(farbe == {1})', label: 'richtig: Rot' }, { value: 'correct(farbe == {2})', label: 'richtig: Blau' }]);
         await env.services.shared.workspace.DocumentBuilder.update([], [document.uri]);
 
@@ -321,6 +331,176 @@ describe('Bauen im Editor', () => {
         expect(removed.text).toBe(`${QUIZ}\n\ncoding q1 {\n}`);
         const added = await set(removed.text, 'correct(farbe == {2})');
         expect(added.text).toBe(`${QUIZ}\n\ncoding q1 {\n  farbe: correct(farbe == {2})\n}`);
+    });
+
+    test('Kodierung: @options macht eine Int-Antwort zur Wahl aus den Einträgen eines Parameters', async () => {
+        const source = `/**
+ * Ein Wochentag.
+ * @options days
+ */
+component Day(days: List<Content>, state chosen: Int? = none): response Int? {
+  group(role: radiogroup, label: "Tag") {
+    for day, d in days {
+      toggle(role: radio, checked: chosen == d, on check: chosen := d) { day }
+    }
+  }
+  response chosen
+}
+
+item q3 "Tag" {
+  tag = Day(days: ["Mo", "Di"])
+}`;
+        const document = await load(source);
+        const coding = describeNode(env.services.Item, document, id(document, 'tag ='))!.coding!;
+        expect(coding.suggestions.slice(0, 2)).toEqual([
+            { value: 'correct(tag == 1)', label: 'richtig: Mo' }, { value: 'correct(tag == 2)', label: 'richtig: Di' }]);
+        await env.services.shared.workspace.DocumentBuilder.update([], [document.uri]);
+    });
+
+    test('@options entscheidet auch, ob die Kodierung Optionen per Text vergleichen darf', async () => {
+        const component = (tag: string) => `/**
+ * Ein Tag.
+ * ${tag}
+ */
+component Day(days: List<Content>, state chosen: Int? = none): response Int? {
+  group(role: radiogroup, label: "Tag") {
+    for day, d in days {
+      toggle(role: radio, checked: chosen == d, on check: chosen := d) { day }
+    }
+  }
+  response chosen
+}
+
+item t4 "Tag" {
+  tag = Day(days: ["Mo", "Di"])
+}
+
+coding t4 {
+  tag: correct(tag == "Di")
+}
+`;
+        expect(format(errors(await env.diagnosticsOf(component('@options days'))))).toBe('');
+        expect(format(errors(await env.diagnosticsOf(component('@icon tabs'))))).not.toBe('');
+    });
+
+    test('@options muss einen Listenparameter nennen und zur Antwort passen', async () => {
+        const warnings = async (tag: string, response = 'Int') => (await env.diagnosticsOf(`/**
+ * Test.
+ * ${tag}
+ */
+component W(items: List<Text>, n: Int = 0): response ${response} {
+  response 1
+}
+`)).filter(d => d.severity === 2).map(d => d.message);
+        expect(await warnings('@options items')).toEqual([]);
+        expect(await warnings('@options n')).toEqual(["@options nennt 'n', aber die Komponente hat keinen Listenparameter dieses Namens."]);
+        expect(await warnings('@options items', 'Text')).toEqual(['@options passt nur zu einer Antwort vom Typ Int, Int? oder Set<Int> (Nummern der Einträge ab 1).']);
+    });
+
+    /** ID of the first call whose source text starts with `prefix` (e.g. a `code(…)` in a coding). */
+    function callId(document: LangiumDocument, prefix: string): string {
+        const node = AstUtils.streamAst(document.parseResult.value).find((n: AstNode) => n.$type === 'Reference' && n.$cstNode?.text.startsWith(prefix));
+        if (!node) throw new Error(`Kein Aufruf beginnt mit ${prefix}`);
+        return env.services.Item.workspace.AstNodeLocator.getAstNodePath(node);
+    }
+
+    test('Kodierung beschreiben: Form, Codes, erkannte Bedingungen', async () => {
+        const source = `item q2 "Quiz" {
+  farbe = Choice(label: "Welche Farbe?", options: ["Rot", "Blau", "Grün"], max: 2)
+  stadt = Gap(label: "Hauptstadt")
+  anteil = NumberGap(label: "Anteil")
+  frei = Gap(label: "Frei")
+}
+
+coding q2 {
+  farbe: correct(farbe == {1, 3}, right: "Gut")
+  stadt: codes(
+    code(1, "richtig", score: 1, when: normalize(stadt) in {"Berlin", "berlin"}),
+    code(2, "Stadt", when: length(stadt) > 3),
+    otherwise: "Nochmal"
+  )
+  anteil: correct(anteil == 3/4)
+}`;
+        const document = await load(source);
+        const coding = (prefix: string) => describeNode(env.services.Item, document, id(document, prefix))!.coding!;
+        const farbe = coding('farbe =');
+        expect(farbe.form).toBe('correct');
+        expect(farbe.rule!.params.find(p => p.name === 'when')!.condition).toEqual(
+            { kind: 'options', response: 'farbe', options: ['Rot', 'Blau', 'Grün'], multiple: true, set: true, selected: [1, 3] });
+        expect(farbe.rule!.params.find(p => p.name === 'right')!.value).toEqual({ kind: 'text', value: 'Gut' });
+        const stadt = coding('stadt =');
+        expect(stadt.form).toBe('codes');
+        expect(stadt.cases!.map(c => c.params.find(p => p.name === 'label')!.value)).toEqual([{ kind: 'text', value: 'richtig' }, { kind: 'text', value: 'Stadt' }]);
+        expect(stadt.cases![0].params.find(p => p.name === 'when')!.condition).toEqual({ kind: 'spellings', response: 'stadt', values: ['Berlin', 'berlin'] });
+        // not a form the editor offers as choices: an expression
+        expect(stadt.cases![1].params.find(p => p.name === 'when')!.condition).toBeUndefined();
+        expect(stadt.rule!.params.map(p => p.name)).toEqual(['otherwise', 'hints', 'solution']);
+        expect(coding('anteil =').rule!.params.find(p => p.name === 'when')!.condition).toEqual({ kind: 'number', response: 'anteil', value: '3/4' });
+        expect(coding('frei =').form).toBe('none');
+        await env.services.shared.workspace.DocumentBuilder.update([], [document.uri]);
+    });
+
+    test('Kodierung: Optionen per Text werden erkannt, unbekannte Texte nicht', async () => {
+        const source = `item q6 {
+  a = Choice(label: "A", options: ["6 + 4", "6 · 4"])
+  b = Choice(label: "B", options: ["6 + 4", "6 · 4"])
+}
+
+coding q6 {
+  a: correct(a == {"6 · 4"})
+  b: correct(b == {"7"})
+}`;
+        const document = await load(source);
+        const when = (prefix: string) => describeNode(env.services.Item, document, id(document, prefix))!.coding!.rule!.params.find(p => p.name === 'when')!.condition;
+        expect(when('a =')).toMatchObject({ kind: 'options', selected: [2], byText: true });
+        expect(when('b =')).toBeUndefined();
+        await env.services.shared.workspace.DocumentBuilder.update([], [document.uri]);
+    });
+
+    test('Kodierung umformen: richtig/falsch ↔ eigene Codes, Bedingung und Rückmeldung bleiben', async () => {
+        const source = `item q3 "Quiz" {
+  farbe = Choice(label: "Welche Farbe?", options: ["Rot", "Blau"])
+}
+
+coding q3 {
+  farbe: correct(farbe == {2}, right: "Gut", wrong: "Schade", hints: ["Himmel"])
+}`;
+        const codes = await edit(source, d => ({ kind: 'codingForm', node: id(d, 'farbe ='), form: 'codes' }));
+        expect(codes.text).toContain(`  farbe: codes(
+    code(1, "richtig", score: 1, when: farbe == {2}, feedback: "Gut"),
+    otherwise: "Schade",
+    hints: ["Himmel"]
+  )
+}`);
+        const back = await edit(codes.text, d => ({ kind: 'codingForm', node: id(d, 'farbe ='), form: 'correct' }));
+        expect(back.text).toContain('  farbe: correct(farbe == {2}, right: "Gut", wrong: "Schade", hints: ["Himmel"])\n}');
+        // without a rule: the first typical condition
+        const fresh = await edit(`item q4 {\n  farbe = Choice(label: "F", options: ["Rot", "Blau"])\n}`, d => ({ kind: 'codingForm', node: id(d, 'farbe ='), form: 'codes' }));
+        expect(fresh.text).toContain('coding q4 {\n  farbe: codes(\n    code(1, "richtig", score: 1, when: farbe == {1})\n  )\n}');
+    });
+
+    test('Codes hinzufügen, duplizieren, nach oben, entfernen', async () => {
+        const source = `item q5 {
+  stadt = Gap(label: "Hauptstadt")
+}
+
+coding q5 {
+  stadt: codes(
+    code(1, "richtig", score: 1, when: stadt == "Berlin"),
+    otherwise: "Nochmal"
+  )
+}`;
+        const added = await edit(source, d => ({ kind: 'codeCase', node: callId(d, 'codes('), action: 'add', index: 0 }));
+        expect(added.text).toContain('    code(1, "richtig", score: 1, when: stadt == "Berlin"),\n    code(2, "Bezeichnung", when: false),\n    otherwise');
+        const copied = await edit(added.text, d => ({ kind: 'codeCase', node: callId(d, 'codes('), action: 'duplicate', index: 0 }));
+        expect(copied.text).toContain('when: stadt == "Berlin"),\n    code(3, "richtig", score: 1, when: stadt == "Berlin"),\n    code(2,');
+        const up = await edit(copied.text, d => ({ kind: 'codeCase', node: callId(d, 'codes('), action: 'up', index: 2 }));
+        expect(up.text).toContain('when: stadt == "Berlin"),\n    code(2, "Bezeichnung", when: false),\n    code(3,');
+        const removed = await edit(up.text, d => ({ kind: 'codeCase', node: callId(d, 'codes('), action: 'remove', index: 0 }));
+        expect(removed.text).toContain('  stadt: codes(\n    code(2, "Bezeichnung", when: false),\n    code(3,');
+        // a code's argument, like any call
+        const label = await edit(removed.text, d => ({ kind: 'setArgument', node: callId(d, 'code(2'), param: 'label', value: '"Stadt"' }));
+        expect(label.text).toContain('code(2, "Stadt", when: false)');
     });
 
     test('Herausziehen: Inhalt wird Komponente, Benutztes wird Parameter; Antworten bleiben', async () => {

@@ -1,5 +1,5 @@
 // Embeds prelude.af as a string, so Node and web workers can load it without file access.
-// std.af is not embedded: it comes from the package @answerfield/stdlib at runtime (src/builtin/builtins.ts).
+// std.af is not embedded: it is a library like the others, which the host hands in (@answerfield/stdlib).
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';

@@ -3,10 +3,10 @@ import type { Diagnostic } from 'vscode-languageserver-types';
 import {
     BUNDLE_FORMAT, BUNDLE_VERSION,
     type BookletDef, type Bundle, type CaseDef, type CodingDef, type ComponentDef, type ElementNode, type Expr, type ItemDef, type PartDef,
-    type FeedbackDef, type ItemParamDef, type Node, type RuleFeedback, type Src
+    type FeedbackDef, type ItemParamDef, type JsonValue, type Node, type RuleFeedback, type Src
 } from '@answerfield/bundle';
 import { EvalError, evaluate, itemVersions, iterate, toJson, isVersion, defaultParams } from '@answerfield/expr';
-import { MEDIA_PARAMETERS, optionComparison, optionNumber, resolvePlaceholder, templateOf, type Placeholder, ast, previewSource, versionDomains, builtinCallOf, builtinElementOf, isMediaPath, isScoreRule, itemRefOf, renderMath, bindingsOf, matchArguments, printType, ruleSources, type ItemServices } from '@answerfield/language';
+import { MEDIA_PARAMETERS, optionComparison, optionNumber, resolvePlaceholder, templateOf, type Placeholder, ast, previewSource, versionDomains, builtinCallOf, builtinElementOf, isMediaPath, isScoreRule, itemRefOf, renderMath, bindingsOf, matchArguments, printType, ruleSources, libraryName, type ItemServices } from '@answerfield/language';
 
 type AstExpression = ast.Expression;
 
@@ -54,6 +54,40 @@ export const META_FUNCTIONS: ReadonlySet<string> = new Set(['changed', 'displaye
 export const RESOLVED_BUILTINS: ReadonlySet<string> = new Set([
     'show', 'variant', 'versions', 'deny', 'allow', 'part', 'instruction', 'manual', 'correct', 'codes', 'code'
 ]);
+
+/** Metadata of an item or booklet: per schema the values of all its parameters, defaults filled in. */
+export interface MetadataEntry {
+    kind: 'item' | 'booklet';
+    name: string;
+    title?: string;
+    meta: Record<string, Record<string, JsonValue>>;
+}
+
+/**
+ * Metadata (`meta`) of the items and booklets of a document, in document order; those without metadata are left
+ * out. Values are encoded as in responses (toJson): whole numbers as numbers, fractions as "3/4", values of an
+ * enumeration as their name, a missing optional value as null. The document must be built (DocumentState.Validated).
+ */
+export function metadataOf(services: ItemServices, document: LangiumDocument): MetadataEntry[] {
+    const compiler = new Compiler(services, {});
+    const entries: MetadataEntry[] = [];
+    for (const element of (document.parseResult.value as ast.Document).elements) {
+        if (!ast.isItem(element) && !ast.isBooklet(element)) continue;
+        const meta: MetadataEntry['meta'] = {};
+        for (const statement of element.body.filter(ast.isMetaStatement)) {
+            const schema = statement.call.target.ref;
+            if (!ast.isMetadataDecl(schema)) continue;
+            const given = new Map((matchArguments(statement.call)?.matches ?? []).map(m => [m.parameter, m.argument.value]));
+            meta[schema.name] = Object.fromEntries(schema.parameters.map(p => {
+                const value = given.get(p) ?? p.defaultValue;
+                return [p.name, value ? compiler.constant(value) : null];
+            }));
+        }
+        if (Object.keys(meta).length === 0) continue;
+        entries.push({ kind: ast.isItem(element) ? 'item' : 'booklet', name: element.name, ...(element.title !== undefined ? { title: element.title } : {}), meta });
+    }
+    return entries;
+}
 
 /**
  * Compiles all items of a document (including items referenced by its booklets) with their codings and all
@@ -371,7 +405,26 @@ class Compiler {
         };
     }
 
-    protected component(component: ast.Component): void {
+    /** Declaration behind each component name in the bundle. */
+    protected readonly declarations = new Map<string, ast.Component>();
+
+    /**
+     * Adds a component to the bundle under its name. Two different components of one name (e.g. an own one in one
+     * folder and one from a library in another) cannot both be in one bundle: an error at the call `at`.
+     */
+    protected component(component: ast.Component, at: AstNode): void {
+        const earlier = this.declarations.get(component.name);
+        if (earlier && earlier !== component) {
+            const where = (c: ast.Component) => {
+                const uri = AstUtils.getDocument(c).uri;
+                const library = libraryName(uri);
+                if (library) return `Bibliothek ${library}`;
+                return this.main ? UriUtils.relative(UriUtils.dirname(this.main.uri), uri) : UriUtils.basename(uri);
+            };
+            this.errors.push(new CompileError(`Zwei verschiedene Komponenten '${component.name}' in einem Bundle (${where(earlier)} und ${where(component)}); eine umbenennen.`, at));
+            return;
+        }
+        this.declarations.set(component.name, component);
         if (this.components[component.name]) return;
         // Register a placeholder first so cycles terminate
         const def: ComponentDef = { name: component.name, params: [], body: [] };
@@ -508,6 +561,9 @@ class Compiler {
             }
             case 'ChildrenStatement':
                 return [{ kind: 'children' }];
+            // Metadata describe the item; they do not go into the bundle (see metadataOf)
+            case 'MetaStatement':
+                return [];
             case 'ResponseStatement':
                 return [{ kind: 'response', value: this.expression((s as ast.ResponseStatement).value) }];
             case 'Binding': {
@@ -609,7 +665,7 @@ class Compiler {
         if (!ast.isComponent(component)) {
             throw new CompileError(`'${ref.target.$refText}' ist keine Komponente.`, ref);
         }
-        this.component(component);
+        this.component(component, ref);
         const args: Record<string, Expr> = {};
         const binds: Record<string, { state: string; index?: Expr }> = {};
         for (const { argument, parameter } of matchArguments(ref)?.matches ?? []) {
@@ -670,6 +726,11 @@ class Compiler {
      */
     protected expressionBudget = 500_000;
 
+    /** Value of a constant expression (metadata), encoded as JSON. */
+    constant(expr: AstExpression): JsonValue {
+        return toJson(evaluate(this.expression(expr), { lookup: name => { throw new EvalError(`'${name}' ist kein fester Wert`); } }));
+    }
+
     protected expression(expr: AstExpression): Expr {
         if (--this.expressionBudget < 0) {
             throw new CompileError('Der Ausdruck wird beim Übersetzen zu groß: Eigene Funktionen sind zu oft ineinander eingesetzt.', expr);
@@ -691,7 +752,7 @@ class Compiler {
         if (ast.isUnaryExpression(expr)) return { op: 'un', operator: expr.operator, operand: this.expression(expr.operand) };
         if (ast.isBinaryExpression(expr)) {
             // Option texts of a choice become its option numbers
-            const byText = optionComparison(expr);
+            const byText = optionComparison(this.services, expr);
             const side = (e: AstExpression, own: boolean): Expr => {
                 if (!own || !byText) return this.expression(e);
                 const number = (t: ast.StringLiteral): Expr => ({ op: 'lit', value: { num: String(optionNumber(byText.options, t.value) ?? 0) } });

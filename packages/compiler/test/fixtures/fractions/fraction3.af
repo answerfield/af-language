@@ -16,7 +16,7 @@ component NumberLine(from: Rational, to: Rational, step: Rational,
   // Die Ebene bildet den Bereich from .. to auf die Breite ab; ohne y ist sie ein flacher Streifen um die Achse.
   plane(x: from .. to, x_axis: "") {
     // Beschriftete Markierungen, z. B. 0, 1/2 und 1 (tick aus std: ein dot mit shape: notch).
-    for m in marks { tick(at: m, label: m) }
+    for m in marks { Tick(at: m, label: m) }
     // `bind: pos` verbindet den Wert in beide Richtungen mit dem Zustand.
     // Der Wert rastet in Schritten von `step` ein; `display` zeigt ihn als Marke auf der Achse.
     value(bind: pos, min: from, max: to, step: step, role: slider,

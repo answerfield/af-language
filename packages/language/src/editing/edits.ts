@@ -3,12 +3,15 @@ import { AstUtils, CstUtils, GrammarUtils, UriUtils, type AstNode, type LangiumD
 import type { TextEdit } from 'vscode-languageserver-types';
 import {
     isBinding, isComponent, isContentStatement, isForStatement, isItem, isLetDecl, isListLiteral, isForVariable, isParameter,
-    isReference, isResponseStatement, isStatement, isStringLiteral, type Binding, type Component, type Expression, type Reference, type Statement
+    isBooklet, isMetadataDecl, isMetaStatement, isNumberLiteral, isReference, isResponseStatement, isStatement, isStringLiteral, isValueArgument,
+    type ValueArgument, type Booklet, type Item, type Binding, type Component, type Document, type Expression, type Reference, type Statement
 } from '../generated/ast.js';
-import { builtinElementOf, folderDistance } from '../item-scope.js';
+import { builtinElementOf, folderDistance, usesOf } from '../item-scope.js';
 import { isBuiltinUri } from '../builtin/builtins.js';
-import { freeName, itemOf, takenNames, templateFor } from './palette.js';
-import { codingsOf, ruleOf } from './coding.js';
+import { librariesOf, libraryName } from '../builtin/libraries.js';
+import { callableFor, freeName, itemOf, libraryOf, paletteOf, takenNames, templateFor } from './palette.js';
+import { codingsOf, codingSuggestions, ruleOf, suggestionsFor } from './coding.js';
+import { declarationTags } from '../docs.js';
 import { matchArguments, printType } from '../type-system.js';
 import type { ItemServices } from '../item-module.js';
 
@@ -46,18 +49,33 @@ export function nodeById(services: ItemServices, document: LangiumDocument, id: 
     return services.workspace.AstNodeLocator.getAstNode(document.parseResult.value, id);
 }
 
-/** The call a statement makes, e.g. `p(…) { … }` or `x = Gap(…)`. */
+/** The call a statement makes, e.g. `p(…) { … }` or `x = Gap(…)`; or the call itself, e.g. `code(…)` in a coding. */
 export function callOf(node: AstNode): Reference | undefined {
+    if (isReference(node) && node.isCall) return node;
     if (isContentStatement(node) && isReference(node.expression)) return node.expression;
+    if (isMetaStatement(node)) return node.call;
     if (isBinding(node) && isReference(node.value)) return node.value;
     return undefined;
 }
 
 /** Body of a container that statements can be inserted into; undefined for non-containers. */
 export function bodyOf(node: AstNode): Statement[] | undefined {
-    if (isItem(node) || isComponent(node) || isForStatement(node)) return node.body;
+    if (isItem(node) || isBooklet(node) || isComponent(node) || isForStatement(node)) return node.body;
     if (isContentStatement(node) && node.hasBody) return node.body;
     return undefined;
+}
+
+/**
+ * Where and what to insert so that a document includes `library`: after the last `use`, else at the start of the
+ * document, after a head comment of `//` lines. Undefined if the document includes it already.
+ */
+export function useInsertion(document: LangiumDocument, library: string): { offset: number; text: string } | undefined {
+    const root = document.parseResult.value as Document;
+    if (usesOf(root).includes(library)) return undefined;
+    const last = root.uses[root.uses.length - 1]?.$cstNode;
+    if (last) return { offset: last.end, text: `\nuse ${library}` };
+    const head = /^(?:[ \t]*\/\/.*\n)+[ \t]*\n/.exec(document.textDocument.getText());
+    return { offset: head ? head[0].length : 0, text: `use ${library}\n\n` };
 }
 
 class Editor {
@@ -76,14 +94,25 @@ class Editor {
             case 'move': return this.move(this.statement(intent.node), this.node(intent.parent), intent.index);
             case 'create': {
                 const target = this.node(intent.target);
-                const { parent, index } = this.place(target, intent.position);
+                let { parent, index } = this.place(target, intent.position);
                 let text: string;
+                let library: string | undefined;
                 try {
+                    const callable = callableFor(this.services, intent.callable, parent);
+                    // Metadata go first in the item or booklet, after the metadata it has
+                    if (isMetadataDecl(callable)) {
+                        const owner = isItem(target) || isBooklet(target) ? target : AstUtils.getContainerOfType(target, n => isItem(n) || isBooklet(n));
+                        if (!owner) throw new EditError('Metadaten gehören zu einer Aufgabe oder einem Testheft.');
+                        parent = owner;
+                        index = (owner as Item | Booklet).body.findIndex(s => !isMetaStatement(s));
+                        if (index < 0) index = (owner as Item | Booklet).body.length;
+                    }
                     text = templateFor(this.services, intent.callable, parent);
+                    library = libraryOf(this.services, callable);
                 } catch (e) {
-                    throw new EditError(e instanceof Error ? e.message : String(e));
+                    throw e instanceof EditError ? e : new EditError(e instanceof Error ? e.message : String(e));
                 }
-                return this.insert(parent, index, text);
+                return this.withUse(this.insert(parent, index, text), library);
             }
             case 'moveTo': {
                 const statement = this.statement(intent.node);
@@ -96,7 +125,109 @@ class Editor {
             case 'addColumn': return this.addColumn(this.node(intent.node));
             case 'scaffold': return this.scaffold(intent.what);
             case 'extract': return this.extract(this.statement(intent.node));
+            case 'use': return intent.include ? this.include(intent.library) : this.exclude(intent.library);
+            case 'codingForm': return this.codingForm(this.node(intent.node), intent.form);
+            case 'codeCase': return this.codeCase(this.node(intent.node), intent.action, intent.index);
         }
+    }
+
+    // --- Coding --------------------------------------------------------------------------------
+
+    /** `correct(…)` ↔ `codes(…)` keeping condition and practice feedback; creates the rule if there is none. */
+    private codingForm(node: AstNode, form: 'correct' | 'codes'): EditResult {
+        if (!isBinding(node)) throw new EditError('Kodiert werden nur Antworten.');
+        const item = itemOf(node);
+        if (!item) throw new EditError('Kodiert werden nur Antworten einer Aufgabe.');
+        const rule = ruleOf(this.services, item, node.name);
+        const call = rule && isReference(rule.value) && rule.value.isCall ? rule.value : undefined;
+        const current = call?.target.$refText;
+        if (rule && current !== 'correct' && current !== 'codes') throw new EditError('Diese Regel lässt sich nur im Text umformen.');
+        if (current === form) return { edits: [] };
+        const arg = (c: Reference, name: string) => matchArguments(c)?.matches.find(m => m.parameter.name === name)?.argument.value.$cstNode?.text;
+        // without a rule: the first typical condition
+        const first = codingSuggestions(this.services, node)[0]?.value;
+        const start = first?.startsWith('correct(') ? first.slice('correct('.length, -1) : 'false';
+        const practice = (c: Reference | undefined) => ['hints', 'solution'].flatMap(p => { const t = c && arg(c, p); return t ? [`${p}: ${t}`] : []; });
+        if (form === 'codes') {
+            const when = call ? arg(call, 'when') ?? 'false' : start;
+            const right = call && arg(call, 'right');
+            const wrong = call && arg(call, 'wrong');
+            const parts = [`code(1, "richtig", score: 1, when: ${when}${right ? `, feedback: ${right}` : ''})`,
+                ...(wrong ? [`otherwise: ${wrong}`] : []), ...practice(call)];
+            return this.setCoding(node, `codes(\n    ${parts.join(',\n    ')}\n  )`);
+        }
+        const cases = call ? call.arguments.filter(a => isValueArgument(a) && !a.parameter) : [];
+        if (cases.length > 1) throw new EditError('Mehrere Codes passen nicht in richtig/falsch; zuerst bis auf einen entfernen.');
+        const only = cases[0] && isValueArgument(cases[0]) && isReference(cases[0].value) ? cases[0].value : undefined;
+        const when = call ? (only && arg(only, 'when')) ?? 'false' : start;
+        const right = only && arg(only, 'feedback');
+        const wrong = call && arg(call, 'otherwise');
+        const parts = [when, ...(right ? [`right: ${right}`] : []), ...(wrong ? [`wrong: ${wrong}`] : []), ...practice(call)];
+        return this.setCoding(node, `correct(${parts.join(', ')})`);
+    }
+
+    /** Adds, removes, duplicates or moves up a `code(…)` in `codes(…)`; new and copied codes get the next free number. */
+    private codeCase(node: AstNode, action: 'add' | 'remove' | 'duplicate' | 'up', index: number): EditResult {
+        if (!isReference(node) || node.target.$refText !== 'codes') throw new EditError('Kein codes(…).');
+        const cases = node.arguments.filter((a): a is ValueArgument => isValueArgument(a) && !a.parameter);
+        const numbers = cases.map(c => isReference(c.value) ? matchArguments(c.value)?.matches.find(m => m.parameter.name === 'code')?.argument.value : undefined)
+            .map(v => v && isNumberLiteral(v) ? v.value : 0);
+        const next = Math.max(0, ...numbers) + 1;
+        const own = cases[index];
+        const indent = (c: ValueArgument) => this.startsLine(this.cst(c).offset) ? `\n${this.lineIndent(this.cst(c).offset)}` : ' ';
+        switch (action) {
+            case 'add': {
+                const text = `code(${next}, "Bezeichnung", when: false)`;
+                const after = own ?? cases.at(-1);
+                if (after) return { edits: [this.insertAt(this.cst(after).end, `,${indent(after)}${text}`)] };
+                const open = GrammarUtils.findNodeForKeyword(node.$cstNode, '(');
+                if (!open) throw new EditError('Argumentliste nicht gefunden.');
+                return { edits: [this.insertAt(open.end, node.arguments.length > 0 ? `${text}, ` : text)] };
+            }
+            case 'duplicate': {
+                if (!own) throw new EditError('Code nicht gefunden.');
+                const number = isReference(own.value) ? matchArguments(own.value)?.matches.find(m => m.parameter.name === 'code')?.argument.value.$cstNode : undefined;
+                const cst = this.cst(own);
+                let copy = cst.text;
+                if (number) copy = copy.slice(0, number.offset - cst.offset) + next + copy.slice(number.end - cst.offset);
+                return { edits: [this.insertAt(cst.end, `,${indent(own)}${copy}`)] };
+            }
+            case 'remove': {
+                if (!own) throw new EditError('Code nicht gefunden.');
+                const args = node.arguments;
+                const i = args.indexOf(own);
+                let { offset: start, end } = this.cst(own);
+                if (i < args.length - 1) end = this.cst(args[i + 1]).offset;
+                else if (i > 0) start = this.cst(args[i - 1]).end;
+                return { edits: [this.edit({ start, end }, '')] };
+            }
+            case 'up': {
+                const previous = cases[index - 1];
+                if (!own || !previous) return { edits: [] };
+                return { edits: [this.edit(this.range(this.cst(previous)), this.cst(own).text), this.edit(this.range(this.cst(own)), this.cst(previous).text)] };
+            }
+        }
+    }
+
+    // --- Libraries -----------------------------------------------------------------------------
+
+    private include(library: string): EditResult {
+        if (librariesOf(this.services.shared).isImplicit(library)) throw new EditError(`'${library}' ist immer eingebunden.`);
+        const use = useInsertion(this.document, library);
+        if (!use) throw new EditError(`'${library}' ist schon eingebunden.`);
+        return { edits: [this.edit({ start: use.offset, end: use.offset }, use.text)] };
+    }
+
+    /** Removes the `use` line, with the blank line after the last one if no `use` remains. */
+    private exclude(library: string): EditResult {
+        const uses = (this.document.parseResult.value as Document).uses;
+        const use = uses.find(u => u.library === library);
+        if (!use?.$cstNode) throw new EditError(`'${library}' ist nicht eingebunden.`);
+        const start = use.$cstNode.offset;
+        let end = use.$cstNode.end;
+        const rest = this.text.slice(end);
+        end += uses.length === 1 ? /^[ \t]*\n([ \t]*\n)?/.exec(rest)?.[0].length ?? 0 : /^[ \t]*\n/.exec(rest)?.[0].length ?? 0;
+        return { edits: [this.edit({ start, end }, '')] };
     }
 
     // --- Palette, duplicate, points, tables ---------------------------------------------------
@@ -302,13 +433,31 @@ class Editor {
         return { edits: [this.insertAt(this.cst(item).end, `\n\ncoding ${item.name} {\n  ${binding.name}: ${value}\n}`)], select };
     }
 
+    /**
+     * A new item: the first item type of the palette with a template (from std, if the host gives it), bound to
+     * `antwort`, with the first coding rule suggested for it; without one just a paragraph.
+     */
+    private newItem(name: string): string {
+        const types = this.services.types.TypeSystem;
+        const root = this.document.parseResult.value;
+        const callable = paletteOf(this.services, this.document.uri)
+            .filter(e => e.response && !e.own && !e.library)
+            .map(e => callableFor(this.services, e.name, root))
+            .find((c): c is Component => isComponent(c) && declarationTags(this.services, c).template !== undefined);
+        const head = `item ${name} "Neue Aufgabe" {\n  p "Aufgabentext"\n`;
+        if (!callable) return `${head}}\n`;
+        const call = declarationTags(this.services, callable).template!.split('\n').join('\n  ');
+        const type = printType(types.responseType(callable)!).replace(/\?$/, '');
+        const rule = suggestionsFor('antwort', type, declarationTags(this.services, callable).options !== undefined)[0].value;
+        return `${head}  antwort = ${call}\n}\n\ncoding ${name} {\n  antwort: ${rule}\n}\n`;
+    }
+
     /** Appends a new item with coding, or a component, named after the file and free in its folder. */
     private scaffold(what: 'item' | 'component'): EditResult {
         const base = UriUtils.basename(this.document.uri).replace(/\.af$/, '');
         const name = this.freeTopName(what === 'item' ? snake(base) || 'aufgabe' : pascal(base) || 'Baustein');
         const text = what === 'item'
-            ? `item ${name} "Neue Aufgabe" {\n  p "Aufgabentext"\n  antwort = Choice(label: "Frage", options: ["Antwort A", "Antwort B", "Antwort C"])\n}\n\n` +
-              `coding ${name} {\n  antwort: correct(antwort == {1})\n}\n`
+            ? this.newItem(name)
             : `/** Kurzbeschreibung: erscheint in der Palette und beim Überfahren. */\ncomponent ${name}(label: Content): response Text {\n` +
               `  state wert: Text = ""\n  input(bind: wert, label: label)\n  response wert\n}\n`;
         const end = this.text.length;
@@ -349,8 +498,9 @@ class Editor {
     /** A top-level name not yet declared in this folder (`base`, `base2`, …). */
     private freeTopName(base: string): string {
         const here = this.document.uri;
+        const libraries = librariesOf(this.services.shared);
         const taken = new Set(this.services.shared.workspace.IndexManager.allElements()
-            .filter(d => folderDistance(here, d.documentUri) === 0 || isBuiltinUri(d.documentUri)).map(d => d.name));
+            .filter(d => folderDistance(here, d.documentUri) === 0 || isBuiltinUri(d.documentUri) || libraries.isImplicit(libraryName(d.documentUri))).map(d => d.name));
         let name = base;
         for (let i = 2; taken.has(name); i++) name = `${base}${i}`;
         return name;
@@ -512,6 +662,19 @@ class Editor {
         return this.edit({ start: offset, end: offset }, newText);
     }
 
+    /**
+     * Adds `use <library>` to an edit that inserts a building block from a library the document does not include yet:
+     * after the last `use`, else at the start of the document, after a head comment of `//` lines.
+     */
+    private withUse(result: EditResult, library: string | undefined): EditResult {
+        const use = library ? useInsertion(this.document, library) : undefined;
+        if (!use) return result;
+        return {
+            edits: [this.edit({ start: use.offset, end: use.offset }, use.text), ...result.edits],
+            select: result.select !== undefined && result.select >= use.offset ? result.select + use.text.length : result.select
+        };
+    }
+
     private edit(range: { start: number; end: number }, newText: string): TextEdit {
         const doc = this.document.textDocument;
         return { range: { start: doc.positionAt(range.start), end: doc.positionAt(range.end) }, newText };
@@ -535,14 +698,14 @@ export function splitTopLevel(text: string): string[] {
     return parts.map(p => p.trim()).filter(p => p !== '');
 }
 
-/** snake_case from a file name ("Brüche 1" → "brueche_1"); prefixed if it starts with a digit. */
-function snake(text: string): string {
+/** snake_case from a file name or name ("Brüche 1" → "brueche_1", "RightAngle" → "right_angle"); prefixed if it starts with a digit. */
+export function snake(text: string): string {
     const s = text.replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss').replace(/Ä/g, 'Ae').replace(/Ö/g, 'Oe').replace(/Ü/g, 'Ue')
         .replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
     return /^\d/.test(s) ? `a${s}` : s;
 }
 
-/** PascalCase from a file name ("sterne_bewertung" → "SterneBewertung"). */
-function pascal(text: string): string {
+/** PascalCase from a file name or name ("sterne_bewertung" → "SterneBewertung"). */
+export function pascal(text: string): string {
     return snake(text).split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join('').replace(/^(\d)/, 'B$1');
 }

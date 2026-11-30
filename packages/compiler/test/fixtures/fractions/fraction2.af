@@ -23,7 +23,7 @@ component FractionShading(parts: Int, label: Content): response Int {
                // Ereignisse ändern nur den eigenen Zustand (:=).
                on check:   shaded := shaded + {i},
                on uncheck: shaded := shaded - {i}) {
-          sector(i, of: parts)
+          Sector(i, of: parts)
         }
       }
     }

@@ -151,6 +151,18 @@ enum Look {
  * Inhalt nur anzeigen, solange `when` gilt. Antworten darin bleiben erhalten; displayed(x) merkt sich die Anzeige.
  *
  * @param when Bedingung; solange sie gilt, ist der Inhalt zu sehen.
+ * @group Ablauf und Medien
+ * @icon show
+ * @template
+ * show(when: true) {
+ *   p "Text"
+ * }
+ * @example
+ * prime = Choice(label: "Ist 21 eine Primzahl?", options: ["ja", "nein"])
+ * show(when: prime == {"nein"}) {
+ *   divisor = Gap(label: "Durch welche Zahl ist 21 teilbar?")
+ * }
+ * @see reference/language#struktur-und-steuerung
  */
 builtin element show(when: Bool) children
 
@@ -238,13 +250,29 @@ builtin element instruction(title: Text? = none) children
 
 // --- Layout ------------------------------------------------------------------
 
-/** Eine Seite der Aufgabe. */
+/**
+ * Eine Seite der Aufgabe.
+ * @group Text und Aufbau
+ * @icon page
+ * @template
+ * page {
+ *   p "Text"
+ * }
+ * @see reference/elements#layout
+ */
 builtin element page() children
 
 /**
  * Abschnitt mit optionaler Überschrift.
  *
  * @param heading Sichtbare Überschrift; benennt den Abschnitt zugleich für Screenreader.
+ * @group Text und Aufbau
+ * @icon heading
+ * @template
+ * section(heading: "Überschrift") {
+ *   p "Text"
+ * }
+ * @see reference/elements#layout
  */
 builtin element section(heading: Content? = none) children
 
@@ -255,6 +283,14 @@ builtin element section(heading: Content? = none) children
  * @param gap Abstand zwischen den Elementen, z. B. 1em.
  * @param keep Auch bei Vergrößerung nebeneinander lassen.
  * @param head In einer Tabelle: Kopfzeile.
+ * @group Text und Aufbau
+ * @icon columns
+ * @template
+ * row {
+ *   p "Links"
+ *   p "Rechts"
+ * }
+ * @see reference/elements#layout
  */
 builtin element row(gap: Size? = none, keep: Bool = false, head: Bool = false) children
 
@@ -270,6 +306,13 @@ builtin element row(gap: Size? = none, keep: Bool = false, head: Bool = false) c
  * @param label Name für Screenreader, z. B. die Frage.
  * @param dropdown Radiogruppe als Auswahlliste zeigen.
  * @param cards Optionen der Auswahllisten als Karten am Anfang oder Ende.
+ * @group Text und Aufbau
+ * @icon group
+ * @template
+ * group(label: "Gruppe") {
+ *   p "Text"
+ * }
+ * @see reference/elements#layout
  */
 builtin element group(role: GroupRole = group, label: Content? = none, dropdown: Bool = false, cards: Side? = none) children
 
@@ -277,6 +320,13 @@ builtin element group(role: GroupRole = group, label: Content? = none, dropdown:
  * Absatz.
  *
  * @param tone Wirkung des Absatzes.
+ * @group Text und Aufbau
+ * @icon paragraph
+ * @template
+ * p "Text"
+ * @example
+ * p { "Lies den Text " strong("genau") "." }
+ * @see reference/elements#layout
  */
 builtin element p(tone: Tone = neutral) children
 
@@ -290,6 +340,17 @@ builtin element p(tone: Tone = neutral) children
  * @param side Seite, an der er steht.
  * @param heading Sichtbare Überschrift; benennt den Block zugleich.
  * @param label Name nur für Screenreader.
+ * @group Text und Aufbau
+ * @icon box
+ * @template
+ * box {
+ *   p "Text"
+ * }
+ * @example
+ * box(tone: warning, heading: "Hinweis") {
+ *   p "Sonntags geschlossen."
+ * }
+ * @see reference/elements#layout
  */
 builtin element box(tone: Tone = neutral, side: Side = start, heading: Content? = none, label: Content? = none) children
 
@@ -299,6 +360,14 @@ builtin element box(tone: Tone = neutral, side: Side = start, heading: Content? 
  *
  * @param ordered Nummeriert.
  * @param label Name für Screenreader.
+ * @group Text und Aufbau
+ * @icon list
+ * @template
+ * list {
+ *   "Erster Eintrag"
+ *   "Zweiter Eintrag"
+ * }
+ * @see reference/elements#layout
  */
 builtin element list(ordered: Bool = false, label: Content? = none) children
 
@@ -310,6 +379,18 @@ builtin element list(ordered: Bool = false, label: Content? = none) children
  * Platz steht es darüber. Direkt in der Aufgabe (für alle Seiten) oder in einer Seite.
  *
  * @param label Name für Screenreader; Standard „Material zur Aufgabe“.
+ * @group Text und Aufbau
+ * @icon document
+ * @template
+ * stimulus {
+ *   p "Material"
+ * }
+ * @example
+ * stimulus(label: "Lesetext") {
+ *   p "Als Tom aufwachte, war es noch dunkel."
+ * }
+ * day = Gap(label: "Welche Tageszeit ist es?")
+ * @see reference/elements#text-tabellen-und-material
  */
 builtin element stimulus(label: Content? = none) children
 
@@ -317,6 +398,19 @@ builtin element stimulus(label: Content? = none) children
  * Tabelle aus Zeilen `row { … }` mit Zellen `cell`; die Kopfzeile ist `row(head: true) { … }`.
  *
  * @param caption Tabellenüberschrift; benennt die Tabelle.
+ * @group Text und Aufbau
+ * @icon table
+ * @template
+ * table {
+ *   row(head: true) { cell "Spalte 1" cell "Spalte 2" }
+ *   row { cell "" cell "" }
+ * }
+ * @example
+ * table(caption: "Eintritt") {
+ *   row(head: true) { cell "Karte" cell "Preis" }
+ *   row { cell "Kinder" cell "3 €" }
+ * }
+ * @see reference/elements#text-tabellen-und-material
  */
 builtin element table(caption: Content? = none) children
 
@@ -324,6 +418,11 @@ builtin element table(caption: Content? = none) children
  * Zelle einer Tabellenzeile; `span` über mehrere Spalten.
  *
  * @param span Anzahl Spalten, über die die Zelle reicht.
+ * @group Text und Aufbau
+ * @icon table
+ * @template
+ * cell ""
+ * @see reference/elements#text-tabellen-und-material
  */
 builtin element cell(span: Int = 1) children
 
@@ -333,6 +432,14 @@ builtin element cell(span: Int = 1) children
  *
  * @param every Jede wievielte Zeile eine Nummer trägt (die erste immer).
  * @param start Nummer der ersten Zeile.
+ * @group Text und Aufbau
+ * @icon lines
+ * @template
+ * lines {
+ *   "Erste Zeile"
+ *   "Zweite Zeile"
+ * }
+ * @see reference/elements#text-tabellen-und-material
  */
 builtin element lines(every: Int = 5, start: Int = 1) children
 
@@ -357,6 +464,11 @@ enum TimerLook {
  * @param label Name der Uhr, z. B. „Lesezeit“.
  * @param look Darstellung der Uhr.
  * @param extended Zeitverlängerung (extended_time) wirkt; false: feste Zeit.
+ * @group Ablauf und Medien
+ * @icon timer
+ * @template
+ * timer(duration: 2min, label: "Bearbeitungszeit")
+ * @see reference/elements#zeit-und-medien
  */
 builtin element timer(duration: Duration, running: Bool = true, label: Content? = none, look: TimerLook = remaining,
                       extended: Bool = true)
@@ -377,6 +489,11 @@ builtin element timer(duration: Duration, running: Bool = true, label: Content? 
  * @param captions Untertitel als WebVTT-Datei (Pflicht bei Video).
  * @param described Fassung mit Audiodeskription, gespielt bei extended_descriptions.
  * @param width Breite eines Videos.
+ * @group Ablauf und Medien
+ * @icon video
+ * @template
+ * media(src: "video.mp4", captions: "video.vtt", label: "Video")
+ * @see reference/elements#zeit-und-medien
  */
 builtin element media(src: Text, playing: Bool = false, from: Duration? = none, to: Duration? = none,
                       label: Content? = none, captions: Text? = none, described: Text? = none, width: Size? = none)
@@ -391,6 +508,11 @@ builtin element media(src: Text, playing: Bool = false, from: Duration? = none, 
  * @param navigation false hält die Navigation an.
  * @param locked true sperrt die Antworten.
  * @param advance true führt einmal zur nächsten Aufgabe.
+ * @group Ablauf und Medien
+ * @icon flow
+ * @template
+ * flow(navigation: true)
+ * @see reference/elements#zeit-und-medien
  */
 builtin element flow(navigation: Bool = true, locked: Bool = false, advance: Bool = false)
 
@@ -398,7 +520,7 @@ builtin element flow(navigation: Bool = true, locked: Bool = false, advance: Boo
 
 /**
  * Schalter mit zwei Zuständen. In einer Ebene mit `at` an einem Punkt; mit Formen als Inhalt sind die Formen Bild und
- * Fläche des Schalters, gesetzt sind sie gefärbt: toggle(checked: …, label: "Teil 1") { sector(1, of: 4) }.
+ * Fläche des Schalters, gesetzt sind sie gefärbt: toggle(checked: …, label: "Teil 1") { Sector(1, of: 4) }.
  *
  * @param role Art des Schalters.
  * @param checked Gesetzt, z. B. i in selected.
@@ -462,6 +584,13 @@ builtin element value<T>(bind: T?, min: T, max: T, step: Rational, label: Conten
  * @param x_axis Name der x-Achse ("" ohne Namen).
  * @param y_axis Name der y-Achse.
  * @param background Bild, das die Fläche füllt.
+ * @group Ebene
+ * @icon plane
+ * @template
+ * plane(x: 0 .. 8, y: 0 .. 6, grid: 1, x_axis: "x", y_axis: "y") {
+ *   dot(at: (2 | 2), label: "A")
+ * }
+ * @see reference/elements#ebene-und-geometrie
  */
 builtin element plane(x: Interval<Rational>, y: Interval<Rational>? = none, grid: Rational? = none, width: Size? = none,
                       x_axis: Content? = none, y_axis: Content? = none, background: Text? = none) children
@@ -480,6 +609,11 @@ enum DotShape {
  * @param at Stelle, z. B. (2 | 1).
  * @param label Beschriftung, z. B. "A".
  * @param shape disc (Scheibe) oder notch (Strich auf der x-Achse).
+ * @group Ebene
+ * @icon point
+ * @template
+ * dot(at: (1 | 1), label: "P")
+ * @see reference/elements#ebene-und-geometrie
  */
 builtin element dot(at: Point?, label: Content? = none, shape: DotShape = disc)
 
@@ -488,6 +622,11 @@ builtin element dot(at: Point?, label: Content? = none, shape: DotShape = disc)
  *
  * @param at Stelle der Textmitte.
  * @param text Text.
+ * @group Ebene
+ * @icon text
+ * @template
+ * caption(at: (1 | 1), text: "Text")
+ * @see reference/elements#ebene-und-geometrie
  */
 builtin element caption(at: Point?, text: Content)
 
@@ -499,6 +638,15 @@ builtin element caption(at: Point?, text: Content)
  * @param points Ecken und Bögen (arc) in Reihenfolge.
  * @param tone Füllung: neutral leer, accent gefärbt; ohne: leicht getönt.
  * @param closed false: offener Linienzug ohne Füllung.
+ * @group Ebene
+ * @icon polygon
+ * @template
+ * polygon(points: [(1 | 1), (4 | 1), (2 | 3)])
+ * @example
+ * plane(x: 0 .. 5, y: 0 .. 4, grid: 1) {
+ *   polygon(points: [(1 | 1), (4 | 1), (1 | 3)], tone: accent)
+ * }
+ * @see reference/elements#ebene-und-geometrie
  */
 builtin element polygon(points: List<Point?>, tone: Tone? = none, closed: Bool = true)
 

@@ -1,19 +1,22 @@
-import { AstUtils, UriUtils, diagnosticData, type AstNode, type ScopeProvider, type FileSystemProvider, type LangiumDocuments, type ValidationAcceptor, type ValidationChecks, type IndexManager } from 'langium';
+import { AstUtils, UriUtils, diagnosticData, type AstNode, type ScopeProvider, type FileSystemProvider, type LangiumDocuments, type ValidationAcceptor, type ValidationChecks, type IndexManager, type URI } from 'langium';
 import {
     isBinding, isBooleanLiteral, isCodingRule, isDocument, isNumberLiteral, isValueArgument, isComponent, isListLiteral, isUnaryExpression, isContentStatement, isElementDecl, isEnumMember, isForStatement,
-    isFunctionDecl, isIfExpression, isItem, isLetDecl, isNoneLiteral, isParameter, isReference, isResponseStatement,
+    isFunctionDecl, isIfExpression, isMetadataDecl, isMetaStatement, isItem, isLetDecl, isNoneLiteral, isParameter, isReference, isResponseStatement,
     isSetLiteral, isStateDecl, isStringLiteral, isBinaryExpression, isBooklet, isIndexAccess, isRangeExpression,
     Component, Item,
     type Assignment, type Binding, type ChildrenStatement, type Coding, type CodingRule, type ContentStatement,
     type Document, type ElementDecl, type Expression, type ForStatement, type FunctionDecl, type Handler,
     type IfExpression, type IndexAccess, type AfLanguageAstType, type LetDecl, type Reference,
-    type StateDecl, type TypeReference, type Booklet, type PointLiteral, type StringLiteral
+    type StateDecl, type TypeReference, type Booklet, type PointLiteral, type StringLiteral, type MetaStatement, type MetadataDecl
 } from './generated/ast.js';
 import type { ItemServices } from './item-module.js';
-import { isAssignable, iterableElement, matchArguments, printType, Types, TypeSystem, type Type } from './type-system.js';
-import { bindingsOf, builtinCallOf, builtinElementOf, folderDistance, isElementPosition, isScoreRule, itemRefOf, ownerOf, ruleAnswer, ruleSources } from './item-scope.js';
+import { isAssignable, iterableElement, matchArguments, plainType, printType, Types, TypeSystem, type Type } from './type-system.js';
+import { bindingsOf, builtinCallOf, builtinElementOf, folderDistance, isElementPosition, isScoreRule, itemRefOf, ownerOf, ruleAnswer, ruleSources, usesOf } from './item-scope.js';
 import { isBuiltinUri } from './builtin/builtins.js';
+import { LANGUAGE_VERSION, isLibraryUri, libraryName, librariesOf, satisfies, type LibraryRegistry } from './builtin/libraries.js';
 import { mathError } from './math.js';
+import { declarationTags, type DocServices } from './docs.js';
+import { pascal, snake } from './editing/edits.js';
 import { numberedOptions, optionComparison, optionNumber } from './options.js';
 import { resolvePlaceholder, templateOf } from './templates.js';
 
@@ -57,6 +60,8 @@ export function registerValidationChecks(services: ItemServices): void {
         Assignment: validator.checkAssignment,
         Coding: validator.checkCoding,
         Booklet: validator.checkBooklet,
+        MetaStatement: validator.checkMeta,
+        MetadataDecl: validator.checkMetadataDecl,
         CodingRule: validator.checkCodingRule
     };
     registry.register(checks, validator);
@@ -87,7 +92,18 @@ export class ItemValidator {
         this.indexManager = services.shared.workspace.IndexManager;
         this.fileSystem = services.shared.workspace.FileSystemProvider;
         this.scopes = () => services.references.ScopeProvider;
+        this.libraries = () => librariesOf(services.shared);
+        this.docServices = services;
     }
+
+    protected readonly docServices: DocServices;
+
+    /** The prelude or an implicit library (std): seen everywhere, and no other declaration may take its names. */
+    protected isBase(uri: URI): boolean {
+        return isBuiltinUri(uri) || this.libraries().isImplicit(libraryName(uri));
+    }
+
+    protected readonly libraries: () => LibraryRegistry;
 
     protected readonly scopes: () => ScopeProvider;
 
@@ -115,20 +131,85 @@ export class ItemValidator {
     // --- Document and declarations -----------------------------------------------
 
     checkDocument(document: Document, accept: ValidationAcceptor): void {
-        // Top-level names are unique per folder and must not shadow the built-in library; other folders may reuse
-        // them (the nearest folder wins, see NearestScope).
+        // Top-level names are unique per folder and must not shadow the prelude or an implicit library (std); other
+        // folders may reuse them (the nearest folder wins, see NearestScope).
         const uri = AstUtils.getDocument(document).uri;
+        const uses = usesOf(document);
         for (const element of document.elements) {
             if (!('name' in element)) continue;
             const name = element.name;
             const clashes = this.indexManager.allElements()
                 .filter(d => d.name === name && (d.type === element.$type || isCallableType(d.type) && isCallableType(element.$type)))
-                .filter(d => isBuiltinUri(d.documentUri) || isBuiltinUri(uri) || folderDistance(uri, d.documentUri) === 0)
+                .filter(d => this.isBase(d.documentUri) || isBuiltinUri(uri) || folderDistance(uri, d.documentUri) === 0)
                 .count();
             if (clashes > 1) {
                 accept('error', `'${name}' ist mehrfach definiert.`, { node: element, property: 'name' });
             }
+            const library = uses.length > 0 ? this.libraryDeclaring(name, element.$type, uses) : undefined;
+            if (library && clashes <= 1) {
+                accept('warning', `'${name}' überdeckt '${name}' aus der Bibliothek ${library}.`, { node: element, property: 'name' });
+            }
         }
+        this.checkUses(document, accept);
+        if (isLibraryUri(uri)) {
+            document.elements.filter(e => isItem(e) || isBooklet(e) || e.$type === 'Coding').forEach(e =>
+                accept('error', 'Eine Bibliothek enthält nur Komponenten, Funktionen, Aufzählungen und Metadaten-Schemas.', { node: e }));
+        }
+    }
+
+    /** `use`: the library exists, fits this language version, is included once and not in a cycle. */
+    protected checkUses(document: Document, accept: ValidationAcceptor): void {
+        const registry = this.libraries();
+        if (document.uses.length === 0) return;
+        const self = libraryName(AstUtils.getDocument(document).uri);
+        const seen = new Set<string>();
+        // Libraries whose declarations this document refers to
+        const used = new Set(AstUtils.streamAst(document).flatMap(n => AstUtils.streamReferences(n))
+            .map(r => 'ref' in r.reference ? r.reference.ref : undefined).filter(t => t !== undefined)
+            .map(t => libraryName(AstUtils.getDocument(t).uri)).filter(n => n !== undefined));
+        for (const use of document.uses) {
+            const name = use.library;
+            const library = registry.get(name);
+            if (!library) {
+                const available = registry.all().map(l => l.name);
+                accept('error', `Bibliothek '${name}' gibt es nicht. ${available.length > 0 ? `Verfügbar: ${available.join(', ')}.` : 'Es sind keine Bibliotheken verfügbar.'}`,
+                    { node: use, property: 'library' });
+                continue;
+            }
+            if (library.implicit) {
+                accept('warning', `Bibliothek '${name}' ist immer eingebunden; use ist hier überflüssig.`, { node: use, property: 'library' });
+                continue;
+            }
+            if (seen.has(name)) accept('warning', `Bibliothek '${name}' ist schon eingebunden.`, { node: use, property: 'library' });
+            else if (!used.has(name)) accept('hint', `Bibliothek '${name}' wird hier nicht genutzt.`, { node: use, property: 'library' });
+            seen.add(name);
+            if (name === self || (self && this.reaches(name, self))) {
+                accept('error', `Bibliotheken binden sich im Kreis ein: ${self} → ${name}.`, { node: use, property: 'library' });
+            }
+            if (library.language && !satisfies(LANGUAGE_VERSION, library.language)) {
+                accept('error', `Bibliothek '${name}' ${library.version} ist für die Sprachversion ${library.language} geprüft, hier ist ${LANGUAGE_VERSION}.`,
+                    { node: use, property: 'library' });
+            }
+            (library.notes ?? []).forEach(note => accept('warning', `Bibliothek '${name}' (${library.package ?? name} ${library.version}): ${note}`,
+                { node: use, property: 'library' }));
+        }
+    }
+
+    /** Does library `from` include `to`, directly or through other libraries? */
+    protected reaches(from: string, to: string, visited = new Set<string>()): boolean {
+        if (visited.has(from)) return false;
+        visited.add(from);
+        const document = this.documents.getDocument(this.libraries().uri(from));
+        const uses = document ? usesOf(document) : [];
+        return uses.includes(to) || uses.some(u => this.reaches(u, to, visited));
+    }
+
+    /** First of the included libraries that declares `name` (a callable for a callable). */
+    protected libraryDeclaring(name: string, type: string, uses: readonly string[]): string | undefined {
+        const declares = this.indexManager.allElements()
+            .filter(d => d.name === name && isLibraryUri(d.documentUri) && (d.type === type || isCallableType(d.type) && isCallableType(type)))
+            .map(d => libraryName(d.documentUri)!).toSet();
+        return uses.find(u => declares.has(u));
     }
 
     checkBuiltinOnly(node: ElementDecl | FunctionDecl, accept: ValidationAcceptor): void {
@@ -141,6 +222,9 @@ export class ItemValidator {
 
     /** Built-in functions have only a signature (prelude); user functions have an expression body and must not recurse. */
     checkFunction(fn: FunctionDecl, accept: ValidationAcceptor): void {
+        if (/^[A-Z]/.test(fn.name)) {
+            accept('hint', `Funktionen schreibt man in snake_case, z. B. '${snake(fn.name)}'; PascalCase steht für Komponenten.`, { node: fn, property: 'name' });
+        }
         if (fn.builtin) {
             this.checkBuiltinOnly(fn, accept);
             if (fn.body) accept('error', 'Eingebaute Funktionen haben keinen Rumpf.', { node: fn, property: 'body' });
@@ -152,7 +236,7 @@ export class ItemValidator {
         }
         fn.parameters.forEach(p => {
             if (p.isState) accept('error', 'Zustandsparameter gibt es nur bei Komponenten.', { node: p, keyword: 'state' });
-            if (p.variadic) accept('error', 'Variadische Parameter sind eingebauten Funktionen vorbehalten.', { node: p, keyword: '...' });
+            if (p.variadic) accept('error', 'Parameter mit ... gibt es nur bei eingebauten Funktionen.', { node: p, keyword: '...' });
             if (p.defaultValue) this.expectAssignable(p.defaultValue, this.types.declaredType(p.type), accept, 'Standardwert');
         });
         this.expectAssignable(fn.body, this.types.declaredType(fn.returnType), accept, 'Ergebnis');
@@ -171,12 +255,85 @@ export class ItemValidator {
         }
     }
 
+    /**
+     * `meta Schema(…)`: directly in an item or booklet, a schema once each, constant values only, and an `id` unique per
+     * schema in the workspace. Arguments are checked like any call (checkReference).
+     */
+    checkMeta(meta: MetaStatement, accept: ValidationAcceptor): void {
+        const owner = meta.$container;
+        if (!isItem(owner) && !isBooklet(owner)) {
+            accept('error', 'meta steht direkt in einer Aufgabe oder einem Testheft.', { node: meta, keyword: 'meta' });
+            return;
+        }
+        const schema = meta.call.target.ref;
+        // Without parentheses checkReference reports the missing call
+        if (!isMetadataDecl(schema) || !meta.call.isCall) return;
+        const earlier = owner.body.filter(isMetaStatement).find(m => m.call.target.ref === schema);
+        if (earlier && earlier !== meta) {
+            accept('error', `Metadaten '${schema.name}' stehen hier schon.`, { node: meta.call, property: 'target' });
+        }
+        for (const argument of meta.call.arguments) {
+            if (isValueArgument(argument) && !isConstant(argument.value)) {
+                accept('error', 'Metadaten sind feste Werte: Text, Zahlen, Wahrheitswerte, Werte einer Aufzählung und Listen davon.', { node: argument.value });
+            }
+        }
+        const id = metaId(meta);
+        if (id === undefined) return;
+        const others = this.documents.all
+            .flatMap(d => (d.parseResult.value as Document).elements)
+            .filter((e): e is Item | Booklet => isItem(e) || isBooklet(e))
+            .flatMap(e => e.body.filter(isMetaStatement))
+            .filter(m => m !== meta && m.call.target.$refText === schema.name && m.call.target.ref === schema && metaId(m) === id)
+            .toArray();
+        if (others.length > 0) {
+            const where = others.map(m => (m.$container as Item | Booklet).name).join(', ');
+            accept('error', `id '${id}' gibt es für ${schema.name} schon (${where}).`, { node: meta.call });
+        }
+    }
+
+    /** A metadata schema: plain parameters of types that are fixed values, with constant defaults. */
+    checkMetadataDecl(decl: MetadataDecl, accept: ValidationAcceptor): void {
+        if (/^[a-z]/.test(decl.name)) {
+            accept('hint', `Metadatenschemata schreibt man in PascalCase, z. B. '${pascal(decl.name)}'.`, { node: decl, property: 'name' });
+        }
+        for (const p of decl.parameters) {
+            if (p.isState || p.variadic) {
+                accept('error', 'Metadaten haben weder Zustandsparameter noch Parameter mit „...“.', { node: p });
+                continue;
+            }
+            if (!isMetadataType(this.types.declaredType(p.type))) {
+                accept('error', `Typ von '${p.name}': Metadaten sind Text, Int, Rational, Bool, Aufzählungen oder List, Set und ? davon.`, { node: p, property: 'type' });
+            }
+            if (p.defaultValue && !isConstant(p.defaultValue)) {
+                accept('error', 'Standardwerte von Metadaten sind feste Werte.', { node: p.defaultValue });
+            }
+        }
+    }
+
+    /** `@options p`: `p` is a list parameter, and the response numbers its entries (Int, Int? or Set<Int>). */
+    protected checkOptionsTag(component: Component, response: Type | undefined, accept: ValidationAcceptor): void {
+        const name = declarationTags(this.docServices, component).options;
+        if (name === undefined) return;
+        const parameter = component.parameters.find(p => p.name === name);
+        const list = parameter && this.types.declaredType(parameter.type);
+        if (!list || (list.kind === 'optional' ? list.inner : list).kind !== 'list') {
+            accept('warning', `@options nennt '${name}', aber die Komponente hat keinen Listenparameter dieses Namens.`, { node: component, property: 'name' });
+        } else if (!response || !['Int', 'Int?', 'Set<Int>'].includes(printType(response))) {
+            accept('warning', '@options passt nur zu einer Antwort vom Typ Int, Int? oder Set<Int> (Nummern der Einträge ab 1).', { node: component, property: 'name' });
+        }
+    }
+
     checkComponent(component: Component, accept: ValidationAcceptor): void {
+        if (/^[a-z]/.test(component.name)) {
+            accept('hint', `Komponenten schreibt man in PascalCase, z. B. '${pascal(component.name)}'; so unterscheiden sie sich von Elementen und Funktionen.`,
+                { node: component, property: 'name' });
+        }
         const responses = component.body.filter(isResponseStatement);
         const nested = AstUtils.streamAllContents(component).filter(isResponseStatement).filter(r => r.$container !== component);
         nested.forEach(r => accept('error', "'response' gehört auf die oberste Ebene der Komponente.", { node: r, keyword: 'response' }));
 
         const declared = this.types.responseType(component);
+        this.checkOptionsTag(component, declared, accept);
         if (declared) {
             if (responses.length === 0) {
                 accept('error', `Komponente '${component.name}' deklariert eine Antwort, hat aber keine 'response'-Anweisung.`, { node: component, property: 'name' });
@@ -194,7 +351,7 @@ export class ItemValidator {
             if (names.has(p.name)) accept('error', `Parameter '${p.name}' ist mehrfach deklariert.`, { node: p, property: 'name' });
             names.add(p.name);
             if (p.defaultValue) this.expectAssignable(p.defaultValue, this.types.declaredType(p.type), accept, 'Standardwert');
-            if (p.variadic) accept('error', 'Variadische Parameter sind eingebauten Funktionen vorbehalten.', { node: p, keyword: '...' });
+            if (p.variadic) accept('error', 'Parameter mit ... gibt es nur bei eingebauten Funktionen.', { node: p, keyword: '...' });
             if (p.isState && !p.defaultValue) {
                 accept('error', `Zustandsparameter '${p.name}' braucht einen Anfangswert für den ungebundenen Aufruf, z. B. state ${p.name}: … = none.`, { node: p, property: 'name' });
             }
@@ -220,7 +377,7 @@ export class ItemValidator {
             if (names.has(p.name)) accept('error', `Parameter '${p.name}' ist mehrfach deklariert.`, { node: p, property: 'name' });
             names.add(p.name);
             if (p.isState) accept('error', 'Parameter einer Aufgabe sind feste Werte, kein Zustand.', { node: p, keyword: 'state' });
-            if (p.variadic) accept('error', 'Variadische Parameter sind eingebauten Funktionen vorbehalten.', { node: p, keyword: '...' });
+            if (p.variadic) accept('error', 'Parameter mit ... gibt es nur bei eingebauten Funktionen.', { node: p, keyword: '...' });
             if (p.defaultValue) this.expectAssignable(p.defaultValue, this.types.declaredType(p.type), accept, 'Standardwert');
             else accept('error', `Parameter '${p.name}' braucht einen Standardwert, z. B. ${p.name}: … = 4.`, { node: p, property: 'name' });
             const type = this.types.declaredType(p.type);
@@ -450,7 +607,7 @@ export class ItemValidator {
     checkBinary(node: Expression, accept: ValidationAcceptor): void {
         if (!isBinaryExpression(node)) return;
         // A choice response compared with option texts: each text must be an option; then the numbers are compared
-        const byText = optionComparison(node);
+        const byText = optionComparison(this.docServices, node);
         if (byText) {
             for (const text of byText.texts) {
                 if (optionNumber(byText.options, text.value) === undefined) {
@@ -471,12 +628,12 @@ export class ItemValidator {
             }
             return;
         }
-        const numbered = numberedOptions(node);
+        const numbered = numberedOptions(this.docServices, node);
         if (numbered) {
             accept('hint', `Option lesbarer als Text: ${numbered.text}.`, { node: numbered.target, data: diagnosticData(IssueCodes.OptionNumbers) });
         }
         const left = this.types.typeOf(node.left), right = this.types.typeOf(node.right);
-        const fail = () => accept('error', `Operator '${node.operator}' passt nicht zu ${printType(left)} und ${printType(right)}.`, { node, property: 'operator' });
+        const fail = () => accept('error', `'${node.operator}' passt nicht zwischen ${plainType(left, false)} und ${plainType(right, false)}.`, { node, property: 'operator' });
         switch (node.operator) {
             case 'and': case 'or':
                 this.expectAssignable(node.left, Types.Bool, accept, 'Operand');
@@ -498,12 +655,32 @@ export class ItemValidator {
         }
     }
 
-    /** A name declared in several folders at the same distance cannot be resolved by nearness. */
+    /**
+     * A name declared in several folders at the same distance cannot be resolved by nearness; nor one that two included
+     * libraries declare. A library name that hides a declaration in the same folder gets a warning.
+     */
     protected checkAmbiguous(ref: Reference, target: AstNode, accept: ValidationAcceptor): void {
         if (!isDocument(target.$container)) return;
         const from = AstUtils.getDocument(ref).uri;
         const to = AstUtils.getDocument(target).uri;
-        if (isBuiltinUri(to) || to.toString() === from.toString()) return;
+        if (this.isBase(to) || to.toString() === from.toString()) return;
+        if (isLibraryUri(to)) {
+            const uses = usesOf(AstUtils.getDocument(ref));
+            const same = this.indexManager.allElements(target.$type).filter(d => d.name === ref.target.$refText).toArray();
+            const libraries = same.filter(d => isLibraryUri(d.documentUri) && uses.includes(libraryName(d.documentUri)!))
+                .map(d => libraryName(d.documentUri)!);
+            if (libraries.length > 1) {
+                accept('error', `'${ref.target.$refText}' gibt es in den Bibliotheken ${libraries.join(' und ')}; nur eine davon einbinden.`,
+                    { node: ref, property: 'target' });
+            }
+            const hidden = same.find(d => !isLibraryUri(d.documentUri) && !isBuiltinUri(d.documentUri)
+                && d.documentUri.toString() !== from.toString() && folderDistance(from, d.documentUri) === 0);
+            if (hidden) {
+                accept('warning', `'${ref.target.$refText}' kommt aus der Bibliothek ${libraryName(to)} und überdeckt '${ref.target.$refText}' aus ${UriUtils.basename(hidden.documentUri)} im selben Ordner.`,
+                    { node: ref, property: 'target' });
+            }
+            return;
+        }
         const nearest = folderDistance(from, to);
         const rivals = this.indexManager.allElements(target.$type)
             .filter(d => d.name === ref.target.$refText && d.documentUri.toString() !== to.toString() && folderDistance(from, d.documentUri) === nearest)
@@ -539,7 +716,7 @@ export class ItemValidator {
             }
         }
         this.checkAmbiguous(ref, target, accept);
-        const callable = isComponent(target) || isElementDecl(target) || isFunctionDecl(target);
+        const callable = isComponent(target) || isElementDecl(target) || isFunctionDecl(target) || isMetadataDecl(target);
         if (ref.isCall && !callable) {
             accept('error', `'${ref.target.$refText}' ist nicht aufrufbar.`, { node: ref, property: 'target' });
             return;
@@ -590,22 +767,29 @@ export class ItemValidator {
         }
     }
 
-    /** At most one fixed schedule (`Listen` from std) per item: several would run at the same time. */
+    /**
+     * At most one fixed schedule per item: several would run at the same time. A fixed schedule is a `flow` that holds
+     * navigation or advances, called directly or in a component (e.g. `Listen` from the library media).
+     */
     checkSchedules(item: Item, accept: ValidationAcceptor): void {
-        const listens = AstUtils.streamAllContents(item).filter(isReference)
-            .filter(r => r.target.ref?.name === 'Listen' && isComponent(r.target.ref) && isBuiltinUri(AstUtils.getDocument(r.target.ref).uri)).toArray();
-        listens.slice(1).forEach(r => accept('warning', 'Mehrere Listen in einer Aufgabe laufen gleichzeitig; je Aufgabe ein fester Ablauf.', { node: r }));
+        const known = new Map<Component, boolean>();
+        const schedules = AstUtils.streamAllContents(item).filter(isReference)
+            .filter(r => isComponent(r.target.ref) ? isSchedule(r.target.ref, known) : isScheduleFlow(r)).toArray();
+        schedules.slice(1).forEach(r => accept('warning', 'Mehrere feste Abläufe in einer Aufgabe laufen gleichzeitig; je Aufgabe einer.', { node: r }));
     }
 
     /**
      * A schedule of one's own (`flow` holding navigation or advancing) works, but comparative tests need the same
-     * schedule for everyone: Listen from std.
+     * schedule for everyone: one from a library.
      */
     protected checkOwnSchedule(ref: Reference, target: AstNode, accept: ValidationAcceptor): void {
         if (!isElementDecl(target) || target.name !== 'flow' || !isBuiltinUri(AstUtils.getDocument(target).uri)) return;
-        if (isBuiltinUri(AstUtils.getDocument(ref).uri)) return;
-        const own = matchArguments(ref)?.matches.some(m => m.parameter.name === 'navigation' || m.parameter.name === 'advance');
-        if (own) accept('warning', 'Eigener fester Ablauf: in Vergleichstests Listen aus std verwenden, damit er für alle gleich ist.', { node: ref, property: 'target' });
+        const here = AstUtils.getDocument(ref).uri;
+        if (isBuiltinUri(here) || isLibraryUri(here)) return;
+        if (isScheduleFlow(ref)) {
+            accept('warning', 'Eigener fester Ablauf: in Vergleichstests einen festen Ablauf aus einer Bibliothek verwenden, damit er für alle gleich ist.',
+                { node: ref, property: 'target' });
+        }
     }
 
     /** A video needs captions (hearing impairment, BITV): any call with `src` and `captions`, e.g. media, Listen, Play. */
@@ -656,7 +840,7 @@ export class ItemValidator {
             const hasContent = isContentStatement(statement) && statement.expression === ref
                 && (statement.hasBody && statement.body.length > 0 || statement.text !== undefined);
             if ((!label || isNoneLiteral(label) || isEmptyString(label)) && !hasContent) {
-                accept('error', `Interaktives Atom '${element.name}' braucht einen zugänglichen Namen (label oder Inhalt).`,
+                accept('error', `'${element.name}' ist ein Bedienelement und braucht einen Namen für Screenreader: label oder Inhalt.`,
                     { node: ref, property: 'target', data: diagnosticData(IssueCodes.MissingLabel) });
             }
         }
@@ -710,9 +894,10 @@ export class ItemValidator {
     // --- Booklets -------------------------------------------------------------------------
 
     checkBooklet(booklet: Booklet, accept: ValidationAcceptor): void {
-        // A booklet body holds parts and at most one versions(…)
+        // A booklet body holds parts, study rules and its metadata
         const parts = booklet.body.filter(s => builtinElementOf(s) === 'part');
         for (const s of booklet.body) {
+            if (isMetaStatement(s)) continue;
             const name = builtinElementOf(s);
             if (name !== 'part' && name !== 'versions' && name !== 'allow' && name !== 'deny') {
                 accept('error', "Ein Testheft besteht aus Teilen: part(\"Titel\") { aufgabe1 aufgabe2 }; dazu Studienregeln wie allow({…}).", { node: s });
@@ -814,12 +999,13 @@ export class ItemValidator {
     // --- Coding --------------------------------------------------------------------------
 
     checkCoding(coding: Coding, accept: ValidationAcceptor): void {
-        const item = coding.item.ref;
+        // after a syntax error the parser may leave a coding without its item
+        const item = coding.item?.ref;
         if (!item) return;
         // At most one coding per item, also across files: the first by URI and offset wins, every other one is reported
         const all = this.documents.all
             .flatMap(d => (d.parseResult.value as Document).elements ?? [])
-            .filter(e => e.$type === 'Coding' && (e as Coding).item.ref === item)
+            .filter(e => e.$type === 'Coding' && (e as Coding).item?.ref === item)
             .toArray() as Coding[];
         if (all.length > 1) {
             const key = (c: Coding) => `${AstUtils.getDocument(c).uri.toString()}#${c.$cstNode?.offset ?? 0}`;
@@ -980,7 +1166,7 @@ export class ItemValidator {
         const actual = this.types.typeOf(expr);
         if (!isAssignable(actual, expected)) {
             const hint = actual.kind === 'optional' && isAssignable(actual.inner, expected) ? ' (Wert kann none sein)' : '';
-            accept('error', `${what}: erwartet ${printType(expected)}, gefunden ${printType(actual)}${hint}.`, { node: expr });
+            accept('error', `${what} braucht ${plainType(expected, true)}, hier steht ${plainType(actual, false)}${hint}.`, { node: expr });
         }
     }
 
@@ -1020,7 +1206,7 @@ export function isMediaPath(text: string): boolean {
 export const MEDIA_PARAMETERS: ReadonlySet<string> = new Set(['image.src', 'media.src', 'media.captions', 'media.described', 'plane.background']);
 
 function isCallableType(type: string): boolean {
-    return type === 'Component' || type === 'ElementDecl' || type === 'FunctionDecl';
+    return type === 'Component' || type === 'ElementDecl' || type === 'FunctionDecl' || type === 'MetadataDecl';
 }
 
 /** True if the type supports < and > (optional numbers too: comparing with none is false). */
@@ -1091,4 +1277,54 @@ export function versionDomains(item: Item): Map<string, Expression> {
     };
     if (when && isValueArgument(when)) visit(when.value);
     return domains;
+}
+
+/** A call of the built-in `flow` that holds navigation or advances: a fixed schedule. */
+function isScheduleFlow(ref: Reference): boolean {
+    const target = ref.target.ref;
+    if (!isElementDecl(target) || target.name !== 'flow' || !isBuiltinUri(AstUtils.getDocument(target).uri)) return false;
+    return matchArguments(ref)?.matches.some(m => m.parameter.name === 'navigation' || m.parameter.name === 'advance') ?? false;
+}
+
+/**
+ * Does a component run a fixed schedule, in its body or in a component it calls? `known` holds the answers of one
+ * check (an item calls the same components many times); a component being visited counts as no schedule (cycles).
+ */
+function isSchedule(component: Component, known: Map<Component, boolean>): boolean {
+    const answer = known.get(component);
+    if (answer !== undefined) return answer;
+    known.set(component, false);
+    const result = AstUtils.streamAllContents(component).filter(isReference)
+        .some(r => isComponent(r.target.ref) ? isSchedule(r.target.ref, known) : isScheduleFlow(r));
+    known.set(component, result);
+    return result;
+}
+
+/** A fixed value: literal text, number, truth value or none, a value of an enumeration, or a list or set of those. */
+function isConstant(expr: Expression): boolean {
+    if (isStringLiteral(expr) || isNumberLiteral(expr) || isBooleanLiteral(expr) || isNoneLiteral(expr)) return true;
+    if (isUnaryExpression(expr)) return expr.operator === '-' && isNumberLiteral(expr.operand);
+    if (isListLiteral(expr) || isSetLiteral(expr)) return expr.elements.every(isConstant);
+    // An unresolved name is reported by the linker; no follow-up error here
+    return isReference(expr) && !expr.isCall && (expr.target.ref === undefined || isEnumMember(expr.target.ref));
+}
+
+/** Types a metadata value may have. */
+function isMetadataType(type: Type): boolean {
+    switch (type.kind) {
+        case 'primitive': return ['Text', 'Int', 'Rational', 'Bool'].includes(type.name);
+        case 'enum': return true;
+        case 'list': case 'set': return isMetadataType(type.element);
+        case 'optional': return isMetadataType(type.inner);
+        default: return false;
+    }
+}
+
+/** Value of the `id` argument of a `meta` (text or number as written), if its schema has a parameter `id`. */
+function metaId(meta: MetaStatement): string | undefined {
+    const match = matchArguments(meta.call)?.matches.find(m => m.parameter.name === 'id');
+    const value = match?.argument.value;
+    if (isStringLiteral(value)) return value.value;
+    if (isNumberLiteral(value)) return value.$cstNode?.text;
+    return undefined;
 }

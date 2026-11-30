@@ -1,59 +1,25 @@
 import type { PaletteEntry } from '@answerfield/editing';
 import { AstUtils, type AstNode, type URI } from 'langium';
 import {
-    isBinding, isComponent, isElementDecl, isItem, isLetDecl, type Component, type Document, type ElementDecl, type Item,
-    type Parameter
+    isBinding, isComponent, isElementDecl, isItem, isLetDecl, isMetadataDecl, isMetaStatement, type Booklet, type Component,
+    type Document, type ElementDecl, type Item, type MetadataDecl, type Parameter
 } from '../generated/ast.js';
 import { isBuiltinUri } from '../builtin/builtins.js';
+import { isLibraryUri, librariesOf, libraryName } from '../builtin/libraries.js';
 import { isRequired, printType } from '../type-system.js';
-import { folderDistance } from '../item-scope.js';
+import { declarationDoc, declarationTags, summaryOf } from '../docs.js';
+import { usesOf, visibility } from '../item-scope.js';
 import type { ItemServices } from '../item-module.js';
 
 export type { PaletteEntry } from '@answerfield/editing';
 
 /**
- * Palette groups for prelude elements and std shapes. Components with a response go to "Aufgabentypen", components
- * from the workspace to "Eigene Bausteine". Anything not usable inside an item (booklet, versions, stateful atoms)
- * is omitted.
+ * Order of the palette groups: those prelude and std name with `@group` in this order (others after them by name), then
+ * one group per library, last the author's own building blocks. What a building block shows and inserts comes from its
+ * doc comment (see declarationTags); there are no names of building blocks in this file.
  */
-const GROUPS: Record<string, string[]> = {
-    'Text und Aufbau': ['p', 'section', 'page', 'box', 'list', 'row', 'group', 'stimulus', 'table', 'cell', 'lines'],
-    'Ablauf und Medien': ['show', 'Listen', 'Play', 'media', 'timer', 'flow'],
-    'Ebene': ['plane', 'dot', 'caption', 'polygon', 'segment', 'line', 'right_angle', 'tick', 'sector'],
-    'Messen und Zeichnen': ['Ruler', 'SetSquare']
-};
-const ORDER = ['Aufgabentypen', ...Object.keys(GROUPS), 'Eigene Bausteine'];
-
-/** Templates with meaningful content; building blocks without one get placeholders for their required parameters. */
-const PRESETS: Record<string, string> = {
-    p: 'p "Text"',
-    section: 'section(heading: "Überschrift") {\n  p "Text"\n}',
-    page: 'page {\n  p "Text"\n}',
-    box: 'box {\n  p "Text"\n}',
-    list: 'list {\n  "Erster Eintrag"\n  "Zweiter Eintrag"\n}',
-    row: 'row {\n  p "Links"\n  p "Rechts"\n}',
-    group: 'group(label: "Gruppe") {\n  p "Text"\n}',
-    stimulus: 'stimulus {\n  p "Material"\n}',
-    table: 'table {\n  row(head: true) { cell "Spalte 1" cell "Spalte 2" }\n  row { cell "" cell "" }\n}',
-    cell: 'cell ""',
-    lines: 'lines {\n  "Erste Zeile"\n  "Zweite Zeile"\n}',
-    show: 'show(when: true) {\n  p "Text"\n}',
-    Listen: 'Listen(src: "audio.mp3", plays: 2, prepare: 30s, pause: 10s, finish: 30s)',
-    Play: 'Play(src: "audio.mp3", plays: 2)',
-    media: 'media(src: "video.mp4", captions: "video.vtt")',
-    timer: 'timer(duration: 2min, label: "Bearbeitungszeit")',
-    flow: 'flow(navigation: true)',
-    plane: 'plane(x: 0 .. 8, y: 0 .. 6, grid: 1, x_axis: "x", y_axis: "y") {\n  dot(at: (2 | 2), label: "A")\n}',
-    dot: 'dot(at: (1 | 1), label: "P")',
-    caption: 'caption(at: (1 | 1), text: "Text")',
-    polygon: 'polygon(points: [(1 | 1), (4 | 1), (2 | 3)])',
-    segment: 'segment(from: (1 | 1), to: (4 | 1))',
-    line: 'line(a: (1 | 1), b: (4 | 2))',
-    right_angle: 'right_angle(vertex: (1 | 1), a: (3 | 1), b: (1 | 3))',
-    Choice: 'Choice(label: "Frage", options: ["Antwort A", "Antwort B", "Antwort C"])',
-    Gap: 'Gap(label: "Lücke")',
-    FreeText: 'FreeText(label: "Antwort")'
-};
+const BUILTIN_ORDER = ['Aufgabentypen', 'Text und Aufbau', 'Ablauf und Medien', 'Ebene'];
+const OWN = 'Eigene Bausteine';
 
 /** Placeholder source text for a parameter, chosen by name, then by type. */
 function placeholder(p: Parameter, type: string): string {
@@ -77,15 +43,42 @@ function placeholder(p: Parameter, type: string): string {
     return 'none';
 }
 
-function callables(services: ItemServices): Array<ElementDecl | Component> {
+function callables(services: ItemServices): Array<ElementDecl | Component | MetadataDecl> {
     return services.shared.workspace.LangiumDocuments.all
         .flatMap(d => (d.parseResult.value as Document).elements)
-        .filter((e): e is ElementDecl | Component => isElementDecl(e) || isComponent(e))
+        .filter((e): e is ElementDecl | Component | MetadataDecl => isElementDecl(e) || isComponent(e) || isMetadataDecl(e))
         .toArray();
 }
 
+/**
+ * Metadata schemas an item or booklet can still add: those it does not use, also from libraries it does not include
+ * yet (adding one includes it), by name.
+ */
+export function metaSchemasFor(services: ItemServices, owner: Item | Booklet): string[] {
+    const used = new Set(owner.body.filter(isMetaStatement).map(m => m.call.target.$refText));
+    return [...new Set(callables(services).filter(isMetadataDecl).map(c => c.name))].filter(n => !used.has(n)).sort();
+}
+
 function isOwn(node: AstNode): boolean {
-    return !isBuiltinUri(AstUtils.getDocument(node).uri);
+    const uri = AstUtils.getDocument(node).uri;
+    return !isBuiltinUri(uri) && !isLibraryUri(uri);
+}
+
+/**
+ * Library a declaration comes from that a document includes with `use`; undefined for the prelude, the implicit
+ * libraries (std) and the workspace.
+ */
+export function libraryOf(services: ItemServices, node: AstNode): string | undefined {
+    const name = libraryName(AstUtils.getDocument(node).uri);
+    return librariesOf(services.shared).isImplicit(name) ? undefined : name;
+}
+
+/**
+ * Order in which a document sees declarations of a name, as in name resolution (see visibility); libraries it does not
+ * include come last, since inserting from the palette includes them.
+ */
+function rank(services: ItemServices, from: URI, uses: readonly string[], node: AstNode): number {
+    return visibility(from, uses, AstUtils.getDocument(node).uri, librariesOf(services.shared).implicit()) ?? Number.MAX_SAFE_INTEGER;
 }
 
 /**
@@ -102,35 +95,42 @@ function related(from: string, dir: string): boolean {
  * marked `@intern` in their doc comment (e.g. generated by the importer for one item) are left out.
  */
 export function paletteOf(services: ItemServices, from?: URI): PaletteEntry[] {
-    const docs = services.documentation.DocumentationProvider;
-    const comments = services.documentation.CommentProvider;
     const types = services.types.TypeSystem;
-    const grouped = new Map(Object.entries(GROUPS).flatMap(([g, names]) => names.map(n => [n, g])));
-    const entries: PaletteEntry[] = [];
+    const entries: Array<PaletteEntry & { index: number }> = [];
     const seen = new Set<string>();
     const folder = (uri: URI) => uri.path.slice(0, uri.path.lastIndexOf('/') + 1);
-    const candidates = callables(services).filter(c => {
-        if (!isOwn(c)) return true;
-        if (/@intern\b/.test(comments.getComment(c) ?? '')) return false;
-        return !from || related(folder(from), folder(AstUtils.getDocument(c).uri));
-    });
-    if (from) candidates.sort((a, b) => folderDistance(from, AstUtils.getDocument(a).uri) - folderDistance(from, AstUtils.getDocument(b).uri));
+    const fromDocument = from && services.shared.workspace.LangiumDocuments.getDocument(from);
+    const uses = fromDocument ? usesOf(fromDocument) : [];
+    const all = callables(services).filter((c): c is ElementDecl | Component => !isMetadataDecl(c));
+    const declared = new Map(all.map((c, i) => [c, i]));
+    const candidates = all.filter(c => !declarationTags(services, c).intern && (!isOwn(c) || !from || related(folder(from), folder(AstUtils.getDocument(c).uri))));
+    if (from) candidates.sort((a, b) => rank(services, from, uses, a) - rank(services, from, uses, b));
     for (const c of candidates) {
         if (seen.has(c.name)) continue;
         const own = isOwn(c);
+        const library = libraryOf(services, c);
+        const tags = declarationTags(services, c);
         const response = isComponent(c) && types.responseType(c) !== undefined;
-        const group = own ? 'Eigene Bausteine' : response ? 'Aufgabentypen' : grouped.get(c.name);
+        // libraries and own files keep their own groups: where a building block comes from stays visible
+        const group = own ? OWN : library ?? tags.group ?? (response ? 'Aufgabentypen' : undefined);
         if (!group) continue;
         seen.add(c.name);
-        const doc = docs.getDocumentation(c)?.replace(/\s*@intern\b/g, '');
+        const details = declarationDoc(services, c).text;
         entries.push({
-            name: c.name, group, response, own,
+            name: c.name, group, response, own, index: declared.get(c)!,
             container: c.acceptsChildren === true,
-            ...(doc ? { doc: doc.split(/\n\s*\n|(?<=\.)\s/)[0].trim() } : {})
+            ...(details ? { doc: summaryOf(details), details } : {}),
+            ...(tags.icon ? { icon: tags.icon } : {}),
+            ...(library ? { library, included: uses.includes(library) } : {})
         });
     }
-    return entries.sort((a, b) => ORDER.indexOf(a.group) - ORDER.indexOf(b.group)
-        || (GROUPS[a.group] ? GROUPS[a.group].indexOf(a.name) - GROUPS[b.group].indexOf(b.name) : a.name.localeCompare(b.name)));
+    // built-in groups in their order, then libraries by name, own building blocks last; inside a group as declared
+    const order = (e: PaletteEntry) => e.own ? [2, ''] as const : e.library ? [1, e.group] as const
+        : [0, BUILTIN_ORDER.includes(e.group) ? String(BUILTIN_ORDER.indexOf(e.group)).padStart(3, '0') : e.group] as const;
+    return entries.sort((a, b) => {
+        const [ka, ga] = order(a), [kb, gb] = order(b);
+        return ka - kb || ga.localeCompare(gb) || a.index - b.index;
+    }).map(({ index: _index, ...entry }) => entry);
 }
 
 /** Names already taken in an item (responses, let, parameters). */
@@ -155,25 +155,45 @@ export function freeName(base: string, taken: Set<string>): string {
  * item. Inside a component there are no bindings: the call stands alone. The nearest declaration of the name wins.
  */
 export function templateFor(services: ItemServices, name: string, target: AstNode): string {
-    const from = AstUtils.getDocument(target).uri;
-    const callable = callables(services).filter(c => c.name === name)
-        .sort((a, b) => folderDistance(from, AstUtils.getDocument(a).uri) - folderDistance(from, AstUtils.getDocument(b).uri))[0];
-    if (!callable) throw new Error(`Baustein '${name}' gibt es nicht.`);
+    const callable = callableFor(services, name, target);
     return callTemplate(services, callable, AstUtils.getContainerOfType(target, isComponent) ? undefined : itemOf(target) ?? null);
 }
 
-/** Call with sample arguments; `item`: bind a response to a free name in it (`null`: an item without names yet). */
-export function callTemplate(services: ItemServices, callable: ElementDecl | Component, item?: Item | null): string {
+/** The declaration a building block of this name at `target` means: the one the document sees first. */
+export function callableFor(services: ItemServices, name: string, target: AstNode): ElementDecl | Component | MetadataDecl {
+    const document = AstUtils.getDocument(target);
+    const uses = usesOf(document);
+    const callable = callables(services).filter(c => c.name === name)
+        .sort((a, b) => rank(services, document.uri, uses, a) - rank(services, document.uri, uses, b))[0];
+    if (!callable) throw new Error(`Baustein '${name}' gibt es nicht.`);
+    return callable;
+}
+
+/**
+ * Call with sample arguments; `item`: bind a response to a free name in it (`null`: an item without names yet). A
+ * metadata schema becomes a `meta` line.
+ */
+export function callTemplate(services: ItemServices, callable: ElementDecl | Component | MetadataDecl, item?: Item | null): string {
     const name = callable.name;
     const types = services.types.TypeSystem;
-    let call = PRESETS[name];
+    if (isMetadataDecl(callable)) return `meta ${name}(${requiredArguments(services, callable.parameters)})`;
+    let call = declarationTags(services, callable).template;
     if (!call) {
-        const args = callable.parameters.filter(p => isRequired(p) && !p.isState && !p.variadic)
-            .map(p => `${p.name}: ${placeholder(p, printType(types.declaredType(p.type)))}`);
+        const args = [requiredArguments(services, callable.parameters)].filter(Boolean);
         call = `${name}${args.length > 0 || !callable.acceptsChildren ? `(${args.join(', ')})` : ''}${callable.acceptsChildren ? ' {\n  "Text"\n}' : ''}`;
     }
     const response = isComponent(callable) && types.responseType(callable) !== undefined;
     return response && item !== undefined ? `${freeName(name, takenNames(item ?? undefined))} = ${call}` : call;
+}
+
+/** Required parameters with placeholders (`label: "Frage", count: 1`); a value of an enumeration is its first member. */
+function requiredArguments(services: ItemServices, parameters: Parameter[]): string {
+    const types = services.types.TypeSystem;
+    return parameters.filter(p => isRequired(p) && !p.isState && !p.variadic).map(p => {
+        const type = types.declaredType(p.type);
+        const value = type.kind === 'enum' && type.decl.members.length > 0 ? type.decl.members[0].name : placeholder(p, printType(type));
+        return `${p.name}: ${value}`;
+    }).join(', ');
 }
 
 /** Preview items for the components of a file (see compileForEditor in the compiler): one per component. */

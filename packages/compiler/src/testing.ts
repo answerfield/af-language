@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { EmptyFileSystem, URI, type LangiumDocument } from 'langium';
-import { createItemServices, loadBuiltinDocuments } from '@answerfield/language';
+import { createItemServices, librariesOf, loadBuiltinDocuments, type LibrarySource } from '@answerfield/language';
 import { compileDocument, type CompileOptions } from './index.js';
 
 /**
@@ -28,12 +28,13 @@ export function stableJson(value: unknown): string {
 /**
  * Compiles the conformance themes in `dir` (the `cases/` folder of @answerfield/conformance) the way their bundles
  * are written: every `.af` file of `dir` (shared sources such as `probes.af` included) in one workspace with
- * validation, each theme with `compileDocument` and no dev fields. Returns theme → bundle as {@link stableJson} text.
+ * validation, with `libraries` (std at least), each theme with `compileDocument` and no dev fields. Returns theme →
+ * bundle as {@link stableJson} text.
  * Throws with all errors if a source does not validate or a theme does not compile.
  */
-export async function compileConformance(dir: string, themes: readonly string[]): Promise<Record<string, string>> {
+export async function compileConformance(dir: string, themes: readonly string[], libraries: readonly LibrarySource[]): Promise<Record<string, string>> {
     const files = readdirSync(dir).filter(f => f.endsWith('.af')).sort();
-    const { shared, Item } = createItemServices(EmptyFileSystem);
+    const { shared, Item } = createItemServices(EmptyFileSystem, { libraries });
     await loadBuiltinDocuments(shared);
     const factory = shared.workspace.LangiumDocumentFactory;
     const documents = files.map(f => factory.fromString(readFileSync(join(dir, f), 'utf8'), URI.file(join(dir, f))));
@@ -58,13 +59,16 @@ export async function compileConformance(dir: string, themes: readonly string[])
     return bundles;
 }
 
-/** Loads all files below `root` plus the inline sources in `extra` into one workspace; returns a function that compiles a file or source text. */
-export async function workspace(extra: Record<string, string>, root: string) {
-    const { shared, Item } = createItemServices(EmptyFileSystem);
+/**
+ * Loads all files below `root` (if given) plus the inline sources in `extra` into one workspace, with `libraries` for
+ * `use`; returns a function that compiles a file or source text.
+ */
+export async function workspace(extra: Record<string, string>, root?: string, options: { libraries?: readonly LibrarySource[] } = {}) {
+    const { shared, Item } = createItemServices(EmptyFileSystem, { libraries: options.libraries });
     await loadBuiltinDocuments(shared);
     const factory = shared.workspace.LangiumDocumentFactory;
     const documents = new Map<string, LangiumDocument>();
-    for (const file of exampleFiles(root, false)) {
+    for (const file of root ? exampleFiles(root, false) : []) {
         documents.set(file, factory.fromString(readFileSync(file, 'utf8'), URI.file(file)));
     }
     for (const [name, text] of Object.entries(extra)) {
@@ -80,4 +84,23 @@ export async function workspace(extra: Record<string, string>, root: string) {
             return compileDocument(Item, documents.get(file)!, options);
         }
     };
+}
+
+/**
+ * Checks a library the way hosts load it, together with the `others` it builds on (e.g. std): its document has no
+ * diagnostic and is formatted. Returns the problems as text lines (empty if there are none).
+ */
+export async function checkLibrary(library: LibrarySource, others: readonly LibrarySource[] = []): Promise<string[]> {
+    const { shared, Item } = createItemServices(EmptyFileSystem, { libraries: [...others.filter(o => o.name !== library.name), library] });
+    await loadBuiltinDocuments(shared);
+    const uri = librariesOf(shared).uri(library.name);
+    const document = shared.workspace.LangiumDocuments.getDocument(uri);
+    if (!document) return [`${library.name}.af wurde nicht geladen`];
+    const problems = (document.diagnostics ?? []).map(d => `${library.name}.af:${d.range.start.line + 1}: ${d.message}`);
+    const edits = await Item.lsp.Formatter!.formatDocument(document, {
+        textDocument: { uri: uri.toString() },
+        options: { tabSize: 2, insertSpaces: true }
+    });
+    edits.forEach(e => problems.push(`${library.name}.af:${e.range.start.line + 1}: nicht formatiert`));
+    return problems;
 }

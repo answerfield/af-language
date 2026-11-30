@@ -1,67 +1,61 @@
-import { AstUtils, isJSDoc, parseJSDoc, type AstNode, type CommentProvider, type JSDocComment, type JSDocTag, type MaybePromise } from 'langium';
+import { AstUtils, type AstNode, type LangiumDocument, type MaybePromise } from 'langium';
+import type { Hover, HoverParams } from 'vscode-languageserver';
 import { MultilineCommentHoverProvider, type LangiumServices } from 'langium/lsp';
 import {
     isBinding, isCodingRule, isComponent, isElementDecl, isEnumMember, isForVariable, isFunctionDecl, isItem,
-    isLetDecl, isParameter, isStateDecl, isBooklet, isEnumDecl, type EnumDecl, type Parameter, type TypeParameter
+    isLetDecl, isParameter, isStateDecl, isBooklet, type Parameter, type TypeParameter
 } from '../generated/ast.js';
+import { declarationDoc, declarationTags, parameterDoc, type DocServices } from '../docs.js';
 import { printType, type TypeSystem } from '../type-system.js';
 import type { ItemAddedServices } from '../item-module.js';
 import { builtinElementOf, isScoreRule, itemRefOf } from '../item-scope.js';
+import { libraryName, librariesOf, type LibraryRegistry } from '../builtin/libraries.js';
+import { libraryMarkdown, libraryOverview } from '../library-overview.js';
+import type { ItemServices } from '../item-module.js';
+import { useAt } from './item-definition.js';
 
 /** Hover showing a declaration's signature (with inferred types) followed by its doc comment. */
 export class ItemHoverProvider extends MultilineCommentHoverProvider {
     protected readonly types: TypeSystem;
-    protected readonly comments: CommentProvider;
+    protected readonly docs: DocServices;
+    protected readonly libraries: LibraryRegistry;
 
     constructor(services: LangiumServices & ItemAddedServices) {
         super(services);
         this.types = services.types.TypeSystem;
-        this.comments = services.documentation.CommentProvider;
+        this.docs = services;
+        this.libraries = librariesOf(services.shared);
+    }
+
+    /** Over `use geometry`: what the library is and contains (the name is no reference in the grammar). */
+    override async getHoverContent(document: LangiumDocument, params: HoverParams): Promise<Hover | undefined> {
+        const use = useAt(document, document.textDocument.offsetAt(params.position));
+        if (!use) return super.getHoverContent(document, params);
+        const overview = libraryOverview(this.docs as ItemServices, use.library);
+        return { contents: { kind: 'markdown', value: overview ? libraryMarkdown(overview) : `Bibliothek \`${use.library}\` gibt es hier nicht.` } };
     }
 
     protected override getAstNodeHoverContent(node: AstNode): MaybePromise<string | undefined> {
         const signature = this.signature(node);
-        const comment = isParameter(node) ? this.parameterDoc(node) : this.describe(node);
-        const parts = [signature ? '```af\n' + signature + '\n```' : undefined, comment].filter(Boolean);
+        const comment = isParameter(node) ? parameterDoc(this.docs, node) : this.describe(node);
+        const parts = [signature ? '```af\n' + signature + '\n```' : undefined, comment, this.origin(node)].filter(Boolean);
         return parts.length > 0 ? parts.join('\n\n---\n\n') : undefined;
     }
 
-    /** Doc comment as JSDoc, if the node has one. */
-    protected jsdoc(node: AstNode): JSDocComment | undefined {
-        const comment = this.comments.getComment(node);
-        return comment && isJSDoc(comment) ? parseJSDoc(comment) : undefined;
+    /** For a declaration from a library: which one, in which version. */
+    protected origin(node: AstNode): string | undefined {
+        const name = libraryName(AstUtils.getDocument(node).uri);
+        const library = name ? this.libraries.get(name) : undefined;
+        return library ? `Bibliothek \`${library.name}\` (${library.package ?? library.name} ${library.version})` : undefined;
     }
 
-    /** Description without tags, then the parameters (`@param name text`) as a list. */
+    /** Description without tags, then the parameters (`@param name text`) as a list, then the example (`@example`). */
     protected describe(node: AstNode): string | undefined {
-        const doc = this.jsdoc(node);
-        if (!doc) return this.documentationProvider.getDocumentation(node);
-        const text = doc.elements.filter(e => !isTag(e)).map(e => e.toMarkdown()).join('\n\n').trim();
-        const params = doc.getTags('param').map(t => paramTag(t)).filter((t): t is [string, string] => t !== undefined)
-            .map(([name, about]) => `- \`${name}\`: ${about}`);
-        return [text, params.length > 0 ? params.join('\n') : ''].filter(Boolean).join('\n\n') || undefined;
-    }
-
-    /**
-     * A parameter: its own doc comment, else the `@param` line of its element, component or function; for a
-     * parameter of an enumeration type also the values and what they mean.
-     */
-    protected parameterDoc(param: Parameter): string | undefined {
-        const own = this.documentationProvider.getDocumentation(param);
-        const owner = param.$container;
-        const tag = owner ? this.jsdoc(owner)?.getTags('param').map(t => paramTag(t)).find(t => t?.[0] === param.name)?.[1] : undefined;
-        const type = this.types.declaredType(param.type);
-        const inner = type.kind === 'optional' ? type.inner : type;
-        const decl = inner.kind === 'enum' && isEnumDecl(inner.decl) ? inner.decl : undefined;
-        return [own ?? tag, decl ? this.enumValues(decl) : undefined].filter(Boolean).join('\n\n') || undefined;
-    }
-
-    /** The values of an enumeration, each with the first sentence of its doc comment. */
-    protected enumValues(decl: EnumDecl): string {
-        return decl.members.map(m => {
-            const about = this.jsdoc(m)?.elements.filter(e => !isTag(e)).map(e => e.toString()).join(' ').trim();
-            return `- \`${m.name}\`${about ? ': ' + firstSentence(about) : ''}`;
-        }).join('\n');
+        const { text, params } = declarationDoc(this.docs, node);
+        const list = params.map(([name, about]) => `- \`${name}\`: ${about}`).join('\n');
+        const { example, see } = declarationTags(this.docs, node);
+        return [text, list, example ? 'Beispiel:\n\n```af\n' + example + '\n```' : '', see ? `[In der Referenz ↗](${see})` : '']
+            .filter(Boolean).join('\n\n') || undefined;
     }
 
     protected signature(node: AstNode): string | undefined {
@@ -95,21 +89,6 @@ export class ItemHoverProvider extends MultilineCommentHoverProvider {
         if (isEnumMember(node)) return `${node.$container.name}.${node.name}`;
         return undefined;
     }
-}
-
-function isTag(e: unknown): e is JSDocTag {
-    return typeof e === 'object' && e !== null && 'name' in e && 'content' in e;
-}
-
-/** `@param name text` → [name, text]. */
-function paramTag(tag: JSDocTag): [string, string] | undefined {
-    const m = /^\s*([A-Za-z_]\w*)\s+([\s\S]*)$/.exec(tag.content.toString());
-    return m ? [m[1], m[2].replace(/\s+/g, ' ').trim()] : undefined;
-}
-
-function firstSentence(text: string): string {
-    const m = /^(.+?[.:])(\s|$)/.exec(text.replace(/\s+/g, ' '));
-    return (m ? m[1] : text).replace(/[.:]$/, '');
 }
 
 function typeParams(tps: TypeParameter[]): string {

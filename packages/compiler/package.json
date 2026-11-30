@@ -1,6 +1,6 @@
 {
   "name": "@answerfield/compiler",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "files": [
     "out",
@@ -24,14 +24,15 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
-    "@answerfield/bundle": "https://github.com/answerfield/af-format/releases/download/v0.1.0/answerfield-bundle-0.1.0.tgz",
-    "@answerfield/expr": "https://github.com/answerfield/af-format/releases/download/v0.1.0/answerfield-expr-0.1.0.tgz",
-    "@answerfield/language": "0.1.0",
+    "@answerfield/bundle": "https://github.com/answerfield/af-format/releases/download/v0.2.0/answerfield-bundle-0.2.0.tgz",
+    "@answerfield/expr": "https://github.com/answerfield/af-format/releases/download/v0.2.0/answerfield-expr-0.2.0.tgz",
+    "@answerfield/language": "0.2.0",
     "langium": "~4.4.0",
     "vscode-languageserver-types": "~3.18.0"
   },
   "devDependencies": {
-    "@answerfield/conformance": "https://github.com/answerfield/af-format/releases/download/v0.1.0/answerfield-conformance-0.1.0.tgz",
+    "@answerfield/conformance": "https://github.com/answerfield/af-format/releases/download/v0.2.0/answerfield-conformance-0.2.0.tgz",
+    "@answerfield/stdlib": "0.2.0",
     "@types/node": "^22.0.0",
     "vitest": "^5.0.5",
     "vscode-languageserver-textdocument": "~1.0.13"

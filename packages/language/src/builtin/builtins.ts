@@ -1,49 +1,42 @@
 import { DefaultWorkspaceManager, URI, type FileSystemNode, type LangiumDocument, type LangiumSharedCoreServices, type WorkspaceFolder } from 'langium';
 import { PRELUDE } from './prelude.generated.js';
+import { librariesOf } from './libraries.js';
 
 export { PRELUDE };
 
-/** URI scheme of the built-in libraries (prelude, std). */
+/** URI scheme of the built-in document, the prelude: what the runtime implements itself. */
 export const BUILTIN_SCHEME = 'af-builtin';
 
-/** True if the URI points to a built-in library document. */
+const PRELUDE_URI = URI.parse(`${BUILTIN_SCHEME}:///prelude.af`);
+
+/** True if the URI points to the built-in document (the prelude). */
 export function isBuiltinUri(uri: URI): boolean {
     return uri.scheme === BUILTIN_SCHEME;
 }
 
 /**
- * True for the sources of the built-in libraries in a checkout of AF or an installed package (language/src/builtin/prelude.af,
- * stdlib/std.af). They are loaded as built-ins already; loaded again as workspace files they would shadow them.
+ * True for the prelude source in a checkout of AF or an installed package (language/src/builtin/prelude.af). It is
+ * loaded as a built-in already; loaded again as a workspace file it would shadow it.
  */
 export function isLibrarySource(path: string): boolean {
-    return /(^|[\\/])(language[\\/]src[\\/]builtin[\\/]prelude|stdlib[\\/]std)\.af$/.test(path);
+    return /(^|[\\/])language[\\/]src[\\/]builtin[\\/]prelude\.af$/.test(path);
 }
 
-let stdlib: Promise<string> | undefined;
-
-/**
- * Text of std.af from the package `@answerfield/stdlib` (a dependency of this package, released with it). Loaded once;
- * bundlers (esbuild) take the package in through the import.
- */
-export function loadStdlib(): Promise<string> {
-    stdlib ??= import('@answerfield/stdlib').then(module => module.STD);
-    return stdlib;
+/** URIs and sources of the built-in documents: the embedded prelude. */
+export function builtinSources(): ReadonlyArray<{ uri: URI; text: string }> {
+    return [{ uri: PRELUDE_URI, text: PRELUDE }];
 }
 
-/** URIs and sources of all built-in libraries: the embedded prelude and std.af from `@answerfield/stdlib`. */
-export async function builtinSources(): Promise<ReadonlyArray<{ uri: URI; text: string }>> {
-    const libraries: Array<[string, string]> = [['prelude.af', PRELUDE], ['std.af', await loadStdlib()]];
-    return libraries.map(([file, text]) => ({ uri: URI.parse(`${BUILTIN_SCHEME}:///${file}`), text }));
-}
-
-/** Creates (but does not register or build) a document for each built-in library. */
+/** Creates (but does not register or build) a document for the prelude and for each library the host gave (see createItemServices). */
 export async function createBuiltinDocuments(shared: LangiumSharedCoreServices): Promise<LangiumDocument[]> {
     const factory = shared.workspace.LangiumDocumentFactory;
-    return (await builtinSources()).map(({ uri, text }) => factory.fromString(text, uri));
+    const registry = librariesOf(shared);
+    const libraries = registry.all().map(l => ({ uri: registry.uri(l.name), text: l.source }));
+    return [...builtinSources(), ...libraries].map(({ uri, text }) => factory.fromString(text, uri));
 }
 
 /**
- * Adds the built-in libraries to the document store and builds them.
+ * Adds the prelude and the host's libraries to the document store and builds them.
  * For tests and tools that run without a language server.
  */
 export async function loadBuiltinDocuments(shared: LangiumSharedCoreServices): Promise<LangiumDocument[]> {
@@ -54,7 +47,7 @@ export async function loadBuiltinDocuments(shared: LangiumSharedCoreServices): P
     return loaded;
 }
 
-/** Workspace manager that adds the built-in libraries to every workspace. */
+/** Workspace manager that adds the built-in libraries and the host's libraries to every workspace. */
 export class ItemWorkspaceManager extends DefaultWorkspaceManager {
     protected readonly shared: LangiumSharedCoreServices;
 
@@ -68,6 +61,7 @@ export class ItemWorkspaceManager extends DefaultWorkspaceManager {
     }
 
     override shouldIncludeEntry(entry: FileSystemNode): boolean {
-        return super.shouldIncludeEntry(entry) && !(entry.isFile && isLibrarySource(entry.uri.path));
+        return super.shouldIncludeEntry(entry)
+            && !(entry.isFile && (isLibrarySource(entry.uri.path) || librariesOf(this.shared).hasFile(entry.uri.fsPath)));
     }
 }

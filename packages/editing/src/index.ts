@@ -27,7 +27,16 @@ export type EditIntent =
     /** Append a new item (with coding) or component to the document, named after the file. */
     | { kind: 'scaffold'; what: 'item' | 'component' }
     /** Turn a statement of an item into a new component; what it uses from the item becomes parameters. */
-    | { kind: 'extract'; node: string };
+    | { kind: 'extract'; node: string }
+    /** Include a library in the document (`use`) or remove its `use` line. */
+    | { kind: 'use'; library: string; include: boolean }
+    /**
+     * Turn the coding rule of response `node` into another form, keeping its condition: `correct(…)` ↔ `codes(…)`,
+     * or create one (`correct`/`codes`) where there is none.
+     */
+    | { kind: 'codingForm'; node: string; form: 'correct' | 'codes' }
+    /** A code in `codes(…)` (node: the call): add one after code `index` (else at the end), remove, duplicate or move it up. */
+    | { kind: 'codeCase'; node: string; action: 'add' | 'remove' | 'duplicate' | 'up'; index: number };
 
 /** Position relative to a node when inserting or moving. */
 export type DropPosition = 'before' | 'after' | 'inside';
@@ -36,13 +45,43 @@ export type DropPosition = 'before' | 'after' | 'inside';
 export interface PaletteEntry {
     name: string;
     group: string;
+    /** Short description: the first sentence of the doc comment. */
     doc?: string;
+    /** Whole description without tags, Markdown (tooltip and search). */
+    details?: string;
+    /** Symbol from the designer's set (`@icon`); without it a general one by kind. */
+    icon?: string;
     /** Component with a response: inserted as `name = …`. */
     response: boolean;
     /** Accepts content. */
     container: boolean;
-    /** From the author's own workspace (not prelude/std). */
+    /** From the author's own workspace (not prelude/std or a library). */
     own: boolean;
+    /** Library the entry comes from; inserting it adds `use <library>` if the document lacks it. */
+    library?: string;
+    /** With `library`: the edited document includes it already. */
+    included?: boolean;
+}
+
+/** A library as the overview shows it, seen from the edited document. */
+export interface LibraryInfo {
+    name: string;
+    version: string;
+    package?: string;
+    /** Where the host found it, in words: „im Arbeitsbereich“, „installiert“, „mitgeliefert“. */
+    origin: string;
+    /** The document includes it, with `use` or because it is `implicit`. */
+    included: boolean;
+    /** Every document includes it without `use` (std); it cannot be included or removed. */
+    implicit?: boolean;
+    /** The document uses something from it (then its `use` cannot simply go). */
+    used: boolean;
+    /** Its declarations in the order of its file, without those marked `@intern`. */
+    entries: Array<{ name: string; kind: 'component' | 'function' | 'enum' | 'metadata'; response?: boolean; doc?: string; icon?: string }>;
+    /** Notes of the host, e.g. that it replaces a bundled library of the same name. */
+    notes: string[];
+    /** Errors in its text (what follows one is missing from it), e.g. „Zeile 12: …“. */
+    problems?: string[];
 }
 
 /** Draggable point of a node (`point(x, y)` as an argument or in a list of points). */
@@ -85,6 +124,39 @@ export interface ParamDescription {
     suggestions?: Array<{ value: string; label?: string }>;
     /** Source text of a new list entry (default: a text). */
     newItem?: string;
+    /** Condition of a coding (`when`) in a form the editor can offer as choices; absent: edit it as an expression. */
+    condition?: ConditionValue;
+}
+
+/** What a coding condition checks, recognized from its source; the editor writes it back in the same form. */
+export type ConditionValue =
+    /** `choice == {1, 3}` or `choice == {"Rot"}` (Choice, `multiple`), `select == 2` (Select); options numbered from 1. */
+    | {
+        kind: 'options'; response: string; options: string[]; multiple: boolean; selected: number[];
+        /** The response is a set: `{…}`. */
+        set: boolean;
+        /** The condition names options by text (`{"6 · 4"}`), written back the same way. */
+        byText?: boolean;
+    }
+    /** `normalize(gap) in {"Berlin", "berlin"}`: accepted spellings. */
+    | { kind: 'spellings'; response: string; values: string[] }
+    /** `number_gap == 3/4`. */
+    | { kind: 'number'; response: string; value: string };
+
+/** The coding rule of a response, for the coding section of its form. */
+export interface CodingDescription {
+    /** `none` without a rule; `other` for any rule but `correct(…)`/`codes(…)` (e.g. a derived score). */
+    form: 'none' | 'correct' | 'codes' | 'other';
+    /** Source of the rule's value. */
+    text?: string;
+    /** `correct(…)` or `codes(…)`, its parameters edited like a node (with `condition` at `when`). */
+    rule?: NodeDescription;
+    /** `codes(…)`: one description per `code(…)`. */
+    cases?: NodeDescription[];
+    /** Typical rules to start from. */
+    suggestions: Array<{ value: string; label?: string }>;
+    /** The rule stands in another file (its name); shown, edited there. */
+    elsewhere?: string;
 }
 
 /** Node as shown in the visual editor (tree and property form). */
@@ -92,9 +164,11 @@ export interface NodeDescription {
     id: string;
     /** E.g. "Choice", "p", "show when", "Text". */
     label: string;
-    kind: 'item' | 'component' | 'element' | 'atom' | 'function' | 'content' | 'show' | 'for' | 'other';
+    kind: 'item' | 'booklet' | 'component' | 'element' | 'atom' | 'function' | 'meta' | 'content' | 'show' | 'for' | 'other';
     binding?: string;
     doc?: string;
+    /** Where the reference explains the building block (`@see`), absolute URL. */
+    reference?: string;
     params: ParamDescription[];
     /** Can hold children. */
     container: boolean;
@@ -104,6 +178,12 @@ export interface NodeDescription {
     points?: PointHandle[];
     /** Further actions offered for this node. */
     actions?: Array<'duplicate' | 'addColumn' | 'extract'>;
+    /** Response of an item: its coding rule. */
+    coding?: CodingDescription;
+    /** Item or booklet: its metadata, one description (kind `meta`) per `meta` line, edited like a call. */
+    meta?: NodeDescription[];
+    /** Item or booklet: metadata schemas it does not use yet; adding one is a `create` intent with the schema as callable. */
+    metaSchemas?: string[];
 }
 
 /** Diagnostic with offsets in the main document. */

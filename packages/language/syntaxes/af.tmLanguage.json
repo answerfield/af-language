@@ -10,7 +10,7 @@
     },
     {
       "name": "keyword.control.af",
-      "match": "\\b(component|children|response|booklet|builtin|element|coding|events|false|state|else|enum|item|none|then|true|and|for|let|not|fn|if|in|on|or)\\b"
+      "match": "\\b(component|children|metadata|response|booklet|builtin|element|coding|events|false|state|else|enum|item|meta|none|then|true|and|for|let|not|use|fn|if|in|on|or)\\b"
     },
     {
       "name": "string.quoted.double.af",

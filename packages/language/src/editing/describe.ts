@@ -1,16 +1,18 @@
-import type { NodeDescription, ParamDescription, PointHandle, ValueDescription } from '@answerfield/editing';
-import type { LangiumDocument } from 'langium';
+import type { CodingDescription, NodeDescription, ParamDescription, PointHandle, ValueDescription } from '@answerfield/editing';
+import { AstUtils, UriUtils, type LangiumDocument } from 'langium';
 import {
     isBinding, isBooleanLiteral, isComponent, isContentStatement, isDimensionLiteral, isElementDecl, isEnumMember,
     isForStatement, isItem, isListLiteral, isNumberLiteral, isRangeExpression, isReference, isStringLiteral,
-    isBinaryExpression, isUnaryExpression, isFunctionDecl, isPointLiteral, isStatement, type Expression
+    isBinaryExpression, isUnaryExpression, isFunctionDecl, isPointLiteral, isStatement, isBooklet, isMetadataDecl, isMetaStatement, isValueArgument,
+    type Binding, type Booklet, type Expression, type Item
 } from '../generated/ast.js';
 import { builtinElementOf } from '../item-scope.js';
+import { declarationDoc, declarationTags, parameterDoc } from '../docs.js';
 import { matchArguments, isRequired, printType } from '../type-system.js';
 import type { ItemServices } from '../item-module.js';
 import { bodyOf, callOf, nodeById, PSEUDO } from './edits.js';
-import { codingSuggestions, ruleOf } from './coding.js';
-import { itemOf } from './palette.js';
+import { codingSuggestions, conditionOf, ruleOf } from './coding.js';
+import { itemOf, metaSchemasFor } from './palette.js';
 
 export type { NodeDescription, ParamDescription, ValueDescription } from '@answerfield/editing';
 
@@ -22,10 +24,11 @@ export function describeNode(services: ItemServices, document: LangiumDocument, 
     const types = services.types.TypeSystem;
     const base = { id, container: bodyOf(node) !== undefined, removable: !isItem(node) };
 
-    if (isItem(node)) {
+    if (isItem(node) || isBooklet(node)) {
         return {
-            ...base, label: `item ${node.name}`, kind: 'item',
-            params: [{ name: PSEUDO.title, label: 'Titel', type: 'Text', required: false, ...(node.title !== undefined ? { value: { kind: 'text', value: node.title } } : {}) }]
+            ...base, removable: false, label: `${isItem(node) ? 'item' : 'booklet'} ${node.name}`, kind: isItem(node) ? 'item' : 'booklet',
+            params: [{ name: PSEUDO.title, label: 'Titel', type: 'Text', required: false, ...(node.title !== undefined ? { value: { kind: 'text', value: node.title } } : {}) }],
+            ...metaDescription(services, document, node)
         };
     }
     if (isComponent(node)) {
@@ -71,7 +74,8 @@ export function describeNode(services: ItemServices, document: LangiumDocument, 
             const match = info?.matches.find(m => m.parameter === p);
             const type = types.declaredType(p.type);
             const enumDecl = type.kind === 'enum' ? type.decl : type.kind === 'optional' && type.inner.kind === 'enum' ? type.inner.decl : undefined;
-            const doc = docs.getDocumentation(p);
+            // own comment, else the @param line of the declaration, plus what enumeration values mean (as in the hover)
+            const doc = parameterDoc(services, p);
             return {
                 name: p.name, label: p.name, type: printType(type), required: isRequired(p),
                 ...(p.defaultValue?.$cstNode ? { default: p.defaultValue.$cstNode.text } : {}),
@@ -83,8 +87,11 @@ export function describeNode(services: ItemServices, document: LangiumDocument, 
     if (isContentStatement(node) && node.text !== undefined) {
         params.unshift({ name: PSEUDO.text, label: 'Text', type: 'Text', required: true, value: { kind: 'text', value: node.text } });
     }
-    const kind = isComponent(callable) ? 'component' : isElementDecl(callable) ? (callable.events.length > 0 ? 'atom' : 'element') : 'function';
-    const doc = docs.getDocumentation(callable);
+    const kind = isComponent(callable) ? 'component' : isElementDecl(callable) ? (callable.events.length > 0 ? 'atom' : 'element')
+        : isMetadataDecl(callable) ? 'meta' : 'function';
+    // the description only: the parameters have their own help at their fields
+    const doc = declarationDoc(services, callable).text;
+    const { see } = declarationTags(services, callable);
     // Draggable handles: (x | y) with literal numbers, also inside lists
     const points: PointHandle[] = [];
     for (const m of info?.matches ?? []) {
@@ -97,16 +104,9 @@ export function describeNode(services: ItemServices, document: LangiumDocument, 
             if (p) points.push({ param: m.parameter.name, index, ...p });
         });
     }
-    // A response of an item: its coding rule, with typical rules to pick from
+    // A response of an item: its coding rule
     const item = isBinding(node) ? itemOf(node) : undefined;
-    if (isBinding(node) && item) {
-        const rule = ruleOf(services, item, node.name);
-        params.push({
-            name: PSEUDO.coding, label: 'Kodierung', type: 'Kodierung', required: false,
-            doc: 'Regel im coding-Block; leer entfernt sie.', suggestions: codingSuggestions(services, node),
-            ...(rule?.value.$cstNode ? { value: { kind: 'expression', text: rule.value.$cstNode.text } } : {})
-        });
-    }
+    const coding = isBinding(node) && item ? describeCoding(services, node, item) : undefined;
     const actions: NonNullable<NodeDescription['actions']> = [];
     if (isStatement(node) && base.removable) actions.push('duplicate');
     if (isStatement(node) && base.removable && item === undefined && itemOf(node)) actions.push('extract');
@@ -116,11 +116,55 @@ export function describeNode(services: ItemServices, document: LangiumDocument, 
         container: base.container || (isElementDecl(callable) && callable.acceptsChildren && isContentStatement(node) && node.text === undefined),
         label: callable.name, kind,
         ...(isBinding(node) ? { binding: node.name } : {}),
+        ...(coding ? { coding } : {}),
         ...(doc ? { doc } : {}),
+        ...(see ? { reference: see } : {}),
         params,
         ...(points.length > 0 ? { points } : {}),
         ...(actions.length > 0 ? { actions } : {})
     };
+}
+
+/**
+ * The coding rule of a response: its form, and for `correct(…)`/`codes(…)` the call and each `code(…)` described like
+ * nodes of the rule's document, with the condition (`when`) recognized where the editor can offer choices.
+ */
+function describeCoding(services: ItemServices, binding: Binding, item: Item): CodingDescription {
+    const suggestions = codingSuggestions(services, binding);
+    const rule = ruleOf(services, item, binding.name);
+    if (!rule) return { form: 'none', suggestions };
+    const document = AstUtils.getDocument(rule);
+    const text = rule.value.$cstNode?.text ?? '';
+    const call = isReference(rule.value) && rule.value.isCall ? rule.value : undefined;
+    const name = call && isFunctionDecl(call.target.ref) ? call.target.ref.name : undefined;
+    const form = name === 'correct' ? 'correct' : name === 'codes' ? 'codes' : 'other';
+    const elsewhere = document !== AstUtils.getDocument(binding) ? UriUtils.basename(document.uri) : undefined;
+    if (form === 'other' || elsewhere || !call) return { form, text, suggestions, ...(elsewhere ? { elsewhere } : {}) };
+    const locator = services.workspace.AstNodeLocator;
+    const describe = (target: Expression): NodeDescription | undefined => {
+        const description = describeNode(services, document, locator.getAstNodePath(target));
+        const when = isReference(target) ? matchArguments(target)?.matches.find(m => m.parameter.name === 'when')?.argument.value : undefined;
+        const condition = conditionOf(services, binding, when);
+        return description && {
+            ...description,
+            params: description.params.map(p => p.name === 'when' && condition ? { ...p, condition } : p)
+        };
+    };
+    const cases = form === 'codes'
+        ? call.arguments.filter(isValueArgument).filter(a => !a.parameter).map(a => describe(a.value)).filter((d): d is NodeDescription => d !== undefined)
+        : undefined;
+    const description = describe(call);
+    return { form, text, suggestions, ...(description ? { rule: description } : {}), ...(cases ? { cases } : {}) };
+}
+
+/** The metadata of an item or booklet for its form: one description per `meta` line and the schemas still to add. */
+function metaDescription(services: ItemServices, document: LangiumDocument, owner: Item | Booklet): Pick<NodeDescription, 'meta' | 'metaSchemas'> {
+    const locator = services.workspace.AstNodeLocator;
+    const meta = owner.body.filter(isMetaStatement)
+        .map(m => describeNode(services, document, locator.getAstNodePath(m)))
+        .filter((d): d is NodeDescription => d !== undefined);
+    const metaSchemas = metaSchemasFor(services, owner);
+    return { ...(meta.length > 0 ? { meta } : {}), ...(metaSchemas.length > 0 ? { metaSchemas } : {}) };
 }
 
 /** Coordinates of `(x | y)` or `point(x, y)` with literal numbers; undefined otherwise. */

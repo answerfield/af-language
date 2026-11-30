@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'vitest';
+import { metadataOf } from '../src/index.js';
 import { workspace } from './helpers.js';
+import { LIBRARY as STD } from '@answerfield/stdlib';
 
 describe('Compiler', () => {
     test('fraction1: Aufgabe, Komponenten aus std, Kodierung', async () => {
@@ -32,13 +34,13 @@ describe('Compiler', () => {
         expect(toggle.element).toBe('toggle');
         expect(Object.keys(toggle.on)).toEqual(['check', 'uncheck']);
         expect(toggle.args.disabled).toEqual({ op: 'lit', value: false });
-        expect(toggle.children[0]).toMatchObject({ kind: 'component', component: 'sector' });
+        expect(toggle.children[0]).toMatchObject({ kind: 'component', component: 'Sector' });
     });
 
     test('Dev-Bundle: Hauptdokument ist Quelle 0, IDs nur dort', async () => {
         const { compile } = await workspace({ lib: `item lib1 { page { pick = Choice(label: "a", options: ["x"]) } }` });
         const { bundle } = compile('lib', { dev: true });
-        expect(bundle.sources).toEqual(['file:///extra/lib.af', 'af-builtin:/std.af']);
+        expect(bundle.sources).toEqual(['file:///extra/lib.af', 'af-library:/std.af']);
         const page = bundle.items[0].body[0] as { id?: string; children: Array<{ id?: string; src?: number[] }> };
         expect(page.id).toBe('/elements@0/body@0');
         expect(page.children[0]).toMatchObject({ id: '/elements@0/body@0/body@0', src: [0, 19, 60] });
@@ -77,7 +79,7 @@ describe('Compiler', () => {
         expect(bundle.items.map(i => i.name)).toEqual(['fraction1', 'fraction2', 'fraction3', 'brueche.teil1.1']);
         expect(bundle.items[3]).toMatchObject({ instruction: true, title: 'So funktioniert der Test', variables: [] });
         expect(bundle.codings.map(c => c.item)).toEqual(['fraction1', 'fraction2', 'fraction3']);
-        expect(Object.keys(bundle.components).sort()).toEqual(['Choice', 'FractionShading', 'FreeText', 'Gap', 'NumberLine', 'sector', 'tick']);
+        expect(Object.keys(bundle.components).sort()).toEqual(['Choice', 'FractionShading', 'FreeText', 'Gap', 'NumberLine', 'Sector', 'Tick']);
         expect(documents.some(d => d.endsWith('fraction2.af'))).toBe(true);
     });
 
@@ -142,6 +144,57 @@ describe('Compiler', () => {
 });
 
 
+describe('Metadaten', () => {
+    const schema = `enum Guideline {
+  numbers,
+  measure
+}
+
+metadata Vera(id: Text, grade: Int, guideline: Guideline, share: Rational = 3/4, level: Int? = none, keywords: List<Text> = [])
+`;
+    const source = (meta: string) => `item mk "Kuchen" {
+${meta}  p "Text"
+}
+
+booklet mh "Heft" {
+  meta Vera(id: "H1", grade: 3, guideline: measure)
+  part("Teil") {
+    mk
+  }
+}
+`;
+
+    test('metadataOf: alle Parameter mit Standardwerten; Brüche als Text, Aufzählungswerte als Name', async () => {
+        const { services } = await workspace({ 'meta/schema': schema, 'meta/mk': source('  meta Vera(id: "M1", grade: 3, guideline: numbers, keywords: ["Eier"])\n') });
+        const document = services.shared.workspace.LangiumDocuments.all.find(d => d.uri.path.endsWith('/meta/mk.af'))!;
+        expect(metadataOf(services, document)).toEqual([
+            { kind: 'item', name: 'mk', title: 'Kuchen', meta: { Vera: { id: 'M1', grade: 3, guideline: 'numbers', share: '3/4', level: null, keywords: ['Eier'] } } },
+            { kind: 'booklet', name: 'mh', title: 'Heft', meta: { Vera: { id: 'H1', grade: 3, guideline: 'measure', share: '3/4', level: null, keywords: [] } } }
+        ]);
+    });
+
+    test('meta ändert das Bundle nicht', async () => {
+        const withMeta = (await workspace({ 'meta/schema': schema, 'meta/mk': source('  meta Vera(id: "M1", grade: 3, guideline: numbers)\n') })).compile('meta/mk');
+        const without = (await workspace({ 'meta/schema': schema, 'meta/mk': source('').replace(/  meta Vera\(id: "H1".*\n/, '') })).compile('meta/mk');
+        expect(withMeta.errors).toEqual([]);
+        expect(JSON.stringify(withMeta.bundle)).toBe(JSON.stringify(without.bundle));
+    });
+});
+
+describe('Komponenten im Bundle', () => {
+    test('zwei verschiedene Komponenten gleichen Namens in einem Bundle sind ein Fehler', async () => {
+        const { compile } = await workspace({
+            'a/tool': 'component Tool() {\n  p "a"\n}\n\nitem ta {\n  Tool()\n}\n',
+            'b/tool': 'component Tool() {\n  p "b"\n}\n\nitem tb {\n  Tool()\n}\n',
+            heft: 'booklet heft_tools "Werkzeuge" {\n  part("Teil") {\n    ta\n    tb\n  }\n}\n'
+        });
+        expect(compile('heft').errors.map(e => e.message))
+            .toEqual(["Zwei verschiedene Komponenten 'Tool' in einem Bundle (a/tool.af und b/tool.af); eine umbenennen."]);
+        // The same component in several items is fine
+        expect(compile('a/tool').errors).toEqual([]);
+    });
+});
+
 describe('Robust beim Tippen', () => {
     test('halbfertige Bindung `x = 5` bringt den Compiler nicht zum Absturz', async () => {
         const { compile } = await workspace({ half: `item half1 { x = 5  y = Gap("a") }` });
@@ -162,7 +215,7 @@ describe('Robust beim Tippen', () => {
         const { createItemServices, loadBuiltinDocuments } = await import('@answerfield/language');
         const { EmptyFileSystem, URI } = await import('langium');
         const { registerCompilerChecks } = await import('../src/index.js');
-        const { shared, Item } = createItemServices(EmptyFileSystem);
+        const { shared, Item } = createItemServices(EmptyFileSystem, { libraries: [STD] });
         registerCompilerChecks(Item);
         await loadBuiltinDocuments(shared);
         const doc = shared.workspace.LangiumDocumentFactory.fromString(`item vc1(n: Int = 1) { versions(when: n in 1 .. 3 and n > 5) p { n } }`, URI.parse('file:///vc.af'));
@@ -178,7 +231,7 @@ describe('Editor-Vorschau für Komponentendateien', () => {
         const { EmptyFileSystem, URI } = await import('langium');
         const { TextDocument } = await import('vscode-languageserver-textdocument');
         const { compileForEditor } = await import('../src/index.js');
-        const { shared, Item } = createItemServices(EmptyFileSystem);
+        const { shared, Item } = createItemServices(EmptyFileSystem, { libraries: [STD] });
         await loadBuiltinDocuments(shared);
         // The file starts empty and is filled by the "Komponente anlegen" template, as in the editor
         const uri = URI.parse('file:///components/stars.af');

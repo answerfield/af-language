@@ -1,6 +1,6 @@
 {
   "name": "@answerfield/language",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "files": [
     "out",
@@ -14,12 +14,18 @@
       "af-source": "./src/index.ts",
       "default": "./out/index.js"
     },
+    "./node": {
+      "types": "./out/node.d.ts",
+      "af-source": "./src/node.ts",
+      "default": "./out/node.js"
+    },
     "./syntaxes/af.tmLanguage.json": "./syntaxes/af.tmLanguage.json",
     "./prelude": {
       "types": "./out/builtin/prelude.generated.d.ts",
       "af-source": "./src/builtin/prelude.generated.ts",
       "default": "./out/builtin/prelude.generated.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
     "langium:generate": "langium generate --mode production",
@@ -28,15 +34,16 @@
     "test": "npm run langium:generate && npm run embed-prelude && vitest run"
   },
   "dependencies": {
-    "@answerfield/editing": "0.1.0",
-    "@answerfield/stdlib": "0.1.0",
+    "@answerfield/editing": "0.2.0",
     "langium": "~4.4.0",
     "temml": "0.14.0",
     "vscode-languageserver": "~10.1.0",
     "vscode-languageserver-types": "~3.18.0"
   },
   "devDependencies": {
-    "@answerfield/bundle": "https://github.com/answerfield/af-format/releases/download/v0.1.0/answerfield-bundle-0.1.0.tgz",
+    "@answerfield/bundle": "https://github.com/answerfield/af-format/releases/download/v0.2.0/answerfield-bundle-0.2.0.tgz",
+    "@answerfield/stdlib": "0.2.0",
+    "@types/node": "^22.0.0",
     "langium-cli": "~4.4.0",
     "vitest": "^5.0.5",
     "vscode-languageserver-textdocument": "~1.0.13"

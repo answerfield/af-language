@@ -5,16 +5,20 @@ grammar AfLanguage
 // ---------------------------------------------------------------------------
 
 entry Document:
-    elements+=TopLevelElement*;
+    uses+=Use* elements+=TopLevelElement*;
+
+// `use geometry`: makes the declarations of a library visible in this document
+Use:
+    'use' library=Name;
 
 TopLevelElement:
-    Component | Item | Coding | Booklet | ElementDecl | FunctionDecl | EnumDecl;
+    Component | Item | Coding | Booklet | ElementDecl | FunctionDecl | EnumDecl | MetadataDecl;
 
 type NamedElement =
-    Component | Item | Booklet | ElementDecl | FunctionDecl | EnumDecl | EnumMember
+    Component | Item | Booklet | ElementDecl | FunctionDecl | EnumDecl | EnumMember | MetadataDecl
     | Parameter | StateDecl | LetDecl | ForVariable | Binding | CodingRule;
 
-type Callable = Component | ElementDecl | FunctionDecl;
+type Callable = Component | ElementDecl | FunctionDecl | MetadataDecl;
 
 // ---------------------------------------------------------------------------
 // Components and items
@@ -45,9 +49,10 @@ Parameter:
 ParameterName returns string:
     Name | 'on' | 'in' | 'children' | 'item' | 'response' | 'booklet';
 
-// Names: `builtin`, `element` and `events` act as keywords only in prelude declarations and are free names elsewhere.
+// Names: `builtin`, `element` and `events` act as keywords only in prelude declarations, `use` only at the start of a
+// document, `metadata` and `meta` only where they start a declaration or statement; elsewhere they are free names.
 Name returns string:
-    ID | 'builtin' | 'element' | 'events';
+    ID | 'builtin' | 'element' | 'events' | 'use' | 'metadata' | 'meta';
 
 TypeReference:
     name=Name ('<' arguments+=TypeReference (',' arguments+=TypeReference)* '>')? (optional?='?')?;
@@ -59,7 +64,7 @@ TypeReference:
 // Conditional display, versions, variants, parts and instructions are prelude elements, not syntax
 // (show, versions, variant, part, instruction).
 Statement:
-    StateDecl | LetDecl | ForStatement | ResponseStatement | ChildrenStatement | Binding | ContentStatement;
+    MetaStatement | StateDecl | LetDecl | ForStatement | ResponseStatement | ChildrenStatement | Binding | ContentStatement;
 
 // Inserts the caller's content (only in components declaring `children`)
 ChildrenStatement:
@@ -87,6 +92,10 @@ ResponseStatement:
 // Named response, e.g. reduce = Gap(label: "…")
 Binding:
     name=Name '=' value=Expression;
+
+// `meta Vera(id: "…", grade: 3)`: metadata of an item or booklet, filling in a metadata schema
+MetaStatement:
+    'meta' call=Reference;
 
 // Element with content (p { … }, p "…", toggle(…) { … }) or rendered content ("…", option)
 ContentStatement:
@@ -118,6 +127,10 @@ CodingRule:
 // ---------------------------------------------------------------------------
 // Built-in declarations (prelude only)
 // ---------------------------------------------------------------------------
+
+// Metadata schema: a signature without body that items and booklets fill in with `meta`
+MetadataDecl:
+    'metadata' name=Name '(' (parameters+=Parameter (',' parameters+=Parameter)*)? ')';
 
 ElementDecl:
     'builtin' 'element' name=Name TypeParameters?

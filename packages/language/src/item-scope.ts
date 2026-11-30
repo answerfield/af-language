@@ -1,24 +1,35 @@
 import {
-    AstUtils, DefaultScopeComputation, DefaultScopeProvider, EMPTY_SCOPE, stream,
+    AstUtils, DefaultScopeComputation, DefaultScopeProvider, EMPTY_SCOPE, StreamScope, stream,
     type AstNode, type AstNodeDescription, type LangiumDocument, type MultiMap, type ReferenceInfo, type Scope,
     type Stream, type LangiumCoreServices, type URI
 } from 'langium';
 import type { Cancellation } from 'langium';
 type CancellationToken = Cancellation.CancellationToken;
 import {
-    Component, ElementDecl, EnumDecl, FunctionDecl, Item as ItemType,
+    Component, ElementDecl, EnumDecl, FunctionDecl, Item as ItemType, MetadataDecl,
     isBinding, isCoding, isCodingRule, isComponent, isFunctionDecl, isContentStatement, isDocument, isElementDecl, isEnumDecl, isHandler,
-    isBooklet, isItem, isReference, isValueArgument,
-    type Binding, type Coding, type CodingRule, type Item, type Reference
+    isBooklet, isItem, isMetaStatement, isReference, isValueArgument,
+    type Binding, type Coding, type CodingRule, type Document, type Item, type Reference
 } from './generated/ast.js';
 import type { TypeSystem } from './type-system.js';
 import { isBuiltinUri } from './builtin/builtins.js';
+import { isLibraryUri, librariesOf, libraryName } from './builtin/libraries.js';
 import type { ItemServices } from './item-module.js';
 
-/** All bindings (named responses) of an item or component, excluding those of nested owners. */
-export function bindingsOf(owner: Item | Component): Binding[] {
-    return AstUtils.streamAllContents(owner).filter(isBinding).filter(b => ownerOf(b) === owner).toArray();
+/**
+ * All bindings (named responses) of an item or component, excluding those of nested owners. Cached per owner:
+ * bindings are syntax, and a changed text is parsed into new nodes.
+ */
+export function bindingsOf(owner: Item | Component): readonly Binding[] {
+    let bindings = bindingCache.get(owner);
+    if (!bindings) {
+        bindings = AstUtils.streamAllContents(owner).filter(isBinding).filter(b => ownerOf(b) === owner).toArray();
+        bindingCache.set(owner, bindings);
+    }
+    return bindings;
 }
+
+const bindingCache = new WeakMap<Item | Component, readonly Binding[]>();
 
 /** Name of the built-in function an expression calls (`correct`, `codes`, `code`, …); otherwise undefined. */
 export function builtinCallOf(expr: AstNode | undefined): string | undefined {
@@ -79,8 +90,11 @@ export function isElementPosition(ref: Reference): boolean {
 }
 
 const CALLABLE_TYPES = new Set<string>([Component.$type, ElementDecl.$type, FunctionDecl.$type]);
-/** Declarations that cannot be referenced in expressions (enums only through their members; items only in booklets). */
-const NOT_REFERENCEABLE = new Set<string>([EnumDecl.$type, ItemType.$type]);
+/**
+ * Declarations that cannot be referenced in expressions (enums only through their members; items only in booklets;
+ * metadata schemas only after `meta`).
+ */
+const NOT_REFERENCEABLE = new Set<string>([EnumDecl.$type, ItemType.$type, MetadataDecl.$type]);
 
 /** Exports top-level declarations and enum members globally; scopes bindings to their item or component. */
 export class ItemScopeComputation extends DefaultScopeComputation {
@@ -118,37 +132,66 @@ export class ItemScopeComputation extends DefaultScopeComputation {
 
 /**
  * Folder distance between two documents: steps up from `from` to the common folder plus steps down to `to`
- * (same folder 0, parent or subfolder 1, sibling folder 2). Built-in libraries are farthest.
+ * (same folder 0, parent or subfolder 1, sibling folder 2). Built-in libraries and libraries are farthest; they have
+ * no folder.
  */
 export function folderDistance(from: URI, to: URI): number {
+    if (from.toString() === to.toString()) return 0;
     // Paths only: the editor's in-memory preview documents share the folder of their file under another scheme
-    if (isBuiltinUri(to) || from.authority !== to.authority) return Number.MAX_SAFE_INTEGER;
+    if (isBuiltinUri(to) || isLibraryUri(to) || isLibraryUri(from) || from.authority !== to.authority) return Number.MAX_SAFE_INTEGER;
     const a = from.path.split('/').slice(0, -1), b = to.path.split('/').slice(0, -1);
     let common = 0;
     while (common < a.length && common < b.length && a[common] === b[common]) common++;
     return a.length - common + (b.length - common);
 }
 
+/** Libraries a document includes with `use`. */
+export function usesOf(document: LangiumDocument | Document): string[] {
+    const root = 'parseResult' in document ? document.parseResult.value as Document : document;
+    return (root.uses ?? []).map(u => u.library).filter((name): name is string => typeof name === 'string' && name.length > 0);
+}
+
 /**
- * Global names, nearest folder first: if several documents declare a name, the one closest to the referencing
- * document wins (e.g. a booklet finds the items of its own import folder, not same-named items of another year).
+ * Rank of a global name as seen from a document; lower wins, undefined is not visible. In this order: the document
+ * itself, the libraries it includes with `use`, the rest of the workspace (nearest folder first), the prelude and the
+ * `implicit` libraries (included everywhere, e.g. std). Other libraries are invisible; the prelude and libraries see
+ * no workspace files.
  */
-class NearestScope implements Scope {
-    constructor(protected readonly inner: Scope, protected readonly from: URI) { }
+export function visibility(from: URI, uses: readonly string[], to: URI, implicit: readonly string[] = []): number | undefined {
+    if (from.toString() === to.toString()) return -2;
+    if (isLibraryUri(to)) {
+        const name = libraryName(to)!;
+        return uses.includes(name) ? -1 : implicit.includes(name) ? Number.MAX_SAFE_INTEGER : undefined;
+    }
+    if (isBuiltinUri(to)) return Number.MAX_SAFE_INTEGER;
+    if (isBuiltinUri(from) || isLibraryUri(from)) return undefined;
+    return folderDistance(from, to);
+}
+
+/**
+ * Global names in the order of {@link visibility}: e.g. a booklet finds the items of its own import folder, not
+ * same-named items of another year; a component from an included library beats one in another folder.
+ */
+class VisibleScope implements Scope {
+    constructor(protected readonly inner: Scope, protected readonly from: URI, protected readonly uses: readonly string[],
+        protected readonly implicit: readonly string[]) { }
 
     getElement(name: string): AstNodeDescription | undefined {
         return this.getElements(name).head();
     }
 
     getElements(name: string): Stream<AstNodeDescription> {
-        const all = this.inner.getElements(name).toArray();
-        if (all.length < 2) return stream(all);
-        const distance = new Map(all.map(d => [d, folderDistance(this.from, d.documentUri)]));
-        return stream(all.sort((x, y) => distance.get(x)! - distance.get(y)!));
+        return this.ranked(this.inner.getElements(name));
     }
 
     getAllElements(): Stream<AstNodeDescription> {
-        return this.inner.getAllElements();
+        return this.ranked(this.inner.getAllElements());
+    }
+
+    protected ranked(elements: Stream<AstNodeDescription>): Stream<AstNodeDescription> {
+        const ranked = elements.map(d => [d, visibility(this.from, this.uses, d.documentUri, this.implicit)] as const)
+            .filter((e): e is readonly [AstNodeDescription, number] => e[1] !== undefined).toArray();
+        return stream(ranked.sort((x, y) => x[1] - y[1]).map(e => e[0]));
     }
 }
 
@@ -156,9 +199,12 @@ class NearestScope implements Scope {
 export class ItemScopeProvider extends DefaultScopeProvider {
     protected readonly types: () => TypeSystem;
 
+    protected readonly shared: ItemServices['shared'];
+
     constructor(services: ItemServices) {
         super(services);
         this.types = () => services.types.TypeSystem;
+        this.shared = services.shared;
     }
 
     override getScope(context: ReferenceInfo): Scope {
@@ -179,18 +225,23 @@ export class ItemScopeProvider extends DefaultScopeProvider {
     }
 
     protected override getGlobalScope(referenceType: string, context: ReferenceInfo): Scope {
-        return new NearestScope(super.getGlobalScope(referenceType, context), AstUtils.getDocument(context.container).uri);
+        const document = AstUtils.getDocument(context.container);
+        return new VisibleScope(super.getGlobalScope(referenceType, context), document.uri, usesOf(document), librariesOf(this.shared).implicit());
     }
 
     protected referenceScope(ref: Reference, context: ReferenceInfo): Scope {
         let scope = super.getScope(context);
         const coding = AstUtils.getContainerOfType(ref, isCoding);
         if (coding) {
-            scope = this.createScopeForNodes(codingSymbols(coding), scope);
+            scope = new StreamScope(stream(this.codingDescriptions(coding)), scope);
         }
         const expected = this.types().expectedEnum(ref);
         if (expected) {
             scope = this.createScopeForNodes(expected.members, scope);
+        }
+        // After `meta` only metadata schemas
+        if (isMetaStatement(ref.$container)) {
+            return new PreferringScope(scope, () => true, d => d.type === MetadataDecl.$type);
         }
         const preferCallable = isElementPosition(ref);
         // Items can only be referenced inside a booklet (part("…") { aufgabe1 })
@@ -198,6 +249,26 @@ export class ItemScopeProvider extends DefaultScopeProvider {
         return new PreferringScope(scope, d => CALLABLE_TYPES.has(d.type) === preferCallable,
             d => !NOT_REFERENCEABLE.has(d.type) || (inBooklet && d.type === ItemType.$type));
     }
+
+    /**
+     * Descriptions of the names in a coding body, once per coding instead of once per reference in it. Recomputed
+     * when the coding links to another item node (the item's file was parsed again).
+     */
+    private codingDescriptions(coding: Coding): AstNodeDescription[] {
+        const item = coding.item.ref;
+        let entry = this.codingCache.get(coding);
+        if (!entry || entry.item !== item) {
+            const descriptions = codingSymbols(coding).flatMap(node => {
+                const name = this.nameProvider.getName(node);
+                return name ? [this.descriptions.createDescription(node, name)] : [];
+            });
+            entry = { item, descriptions };
+            this.codingCache.set(coding, entry);
+        }
+        return entry.descriptions;
+    }
+
+    private readonly codingCache = new WeakMap<Coding, { item: Item | undefined; descriptions: AstNodeDescription[] }>();
 }
 
 /**

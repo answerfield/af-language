@@ -1,13 +1,14 @@
 import { EmptyFileSystem, URI, type LangiumDocument } from 'langium';
 import type { Diagnostic } from 'vscode-languageserver-types';
-import { createItemServices, loadBuiltinDocuments } from '../src/index.js';
+import { createItemServices, loadBuiltinDocuments, type LibrarySource } from '../src/index.js';
 import type { Document } from '../src/generated/ast.js';
+import { LIBRARY as STD } from '@answerfield/stdlib';
 
 let counter = 0;
 
-/** Creates services with the built-in libraries loaded, plus helpers to validate source text. */
-export async function setup() {
-    const services = createItemServices(EmptyFileSystem);
+/** Creates services with the prelude, std (as hosts bundle it) and `libraries` loaded, plus helpers to validate source text. */
+export async function setup(libraries: readonly LibrarySource[] = []) {
+    const services = createItemServices(EmptyFileSystem, { libraries: [STD, ...libraries.filter(l => l.name !== STD.name)] });
     const builtins = await loadBuiltinDocuments(services.shared);
 
     /** Parses and validates one or more sources together (they stay in the workspace); `{ path, text }` sets the file path. */

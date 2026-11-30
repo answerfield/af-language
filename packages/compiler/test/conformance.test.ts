@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, test } from 'vitest';
 import { BUNDLE_VERSION } from '@answerfield/bundle';
 import { THEMES } from '@answerfield/conformance';
+import { LIBRARY as STD } from '@answerfield/stdlib';
 import { compileConformance } from '../src/testing.js';
 
 const require = createRequire(import.meta.url);
@@ -59,7 +60,7 @@ function readGolden(theme: string): string | undefined {
 }
 
 let compiled: Record<string, string>;
-beforeAll(async () => { compiled = await compileConformance(CASES, THEMES); }, 60_000);
+beforeAll(async () => { compiled = await compileConformance(CASES, THEMES, [STD]); }, 60_000);
 
 describe('Konformitätsfälle als Goldens des Compilers', () => {
     test.each([...THEMES])('Kompilierung von %s entspricht dem Golden', theme => {

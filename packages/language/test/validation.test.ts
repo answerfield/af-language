@@ -3,6 +3,7 @@ import type { Diagnostic } from 'vscode-languageserver-types';
 import { AstUtils } from 'langium';
 import { isReference, type Booklet, type Item } from '../src/generated/ast.js';
 import { errors, format, setup } from './helpers.js';
+import { LIBRARY as STD } from '@answerfield/stdlib';
 
 let check: (source: string) => Promise<Diagnostic[]>;
 
@@ -22,24 +23,24 @@ async function expectNoErrors(source: string): Promise<void> {
 
 describe('Typprüfung', () => {
     test('Bedingung muss Bool sein', () => expectError(`
-        item t1 { page { show(when: 1 + 2) { p "x" } } }`, /Argument 'when': erwartet Bool, gefunden Int/));
+        item t1 { page { show(when: 1 + 2) { p "x" } } }`, /Argument 'when' braucht .*\(Bool\), hier steht .*\(Int\)/));
 
     test('Zuweisung prüft den Zustandstyp', () => expectError(`
         component C(): response Int {
           state n: Int = 0
           toggle(label: "a", on check: n := "zwei")
           response n
-        }`, /Zuweisung: erwartet Int, gefunden Text/));
+        }`, /Zuweisung braucht .*\(Int\), hier steht .*\(Text\)/));
 
     test('Argumenttypen werden geprüft', () => expectError(`
-        item t2 { page { x = FreeText(label: "a", max: "viel") } }`, /Argument 'max': erwartet Int, gefunden Text/));
+        item t2 { page { x = FreeText(label: "a", max: "viel") } }`, /Argument 'max' braucht .*\(Int\), hier steht .*\(Text\)/));
 
     test('Antwort passt zum deklarierten Typ', () => expectError(`
         component C(): response Int {
           state t: Text = ""
           input(bind: t, label: "x")
           response t
-        }`, /Antwort: erwartet Int, gefunden Text/));
+        }`, /Antwort braucht .*\(Int\), hier steht .*\(Text\)/));
 
     test('optionale Werte sind nicht ohne Weiteres zuweisbar', () => expectError(`
         component C(): response Rational {
@@ -61,7 +62,7 @@ describe('Typprüfung', () => {
           state pos: Rational? = none
           value(bind: pos, min: 0, max: "eins", step: 1/10, label: "x")
           response pos
-        }`, /Argument 'max': erwartet Rational, gefunden Text/));
+        }`, /Argument 'max' braucht .*\(Rational\), hier steht .*\(Text\)/));
 
     test('unbekannter Typ', () => expectError(`
         component C(x: Foo) { p "x" }`, /Unbekannter Typ 'Foo'/));
@@ -104,7 +105,7 @@ describe('Compiler-Regeln', () => {
           state b: Bool = false
           toggle(checked: b)
           response b
-        }`, /braucht einen zugänglichen Namen/));
+        }`, /braucht einen Namen für Screenreader/));
 
     test('Inhalt eines toggle gilt als Name', () => expectNoErrors(`
         component C(): response Bool {
@@ -152,7 +153,7 @@ describe('Compiler-Regeln', () => {
 
     test('Bedingung einer Kodierregel muss Bool sein', () => expectError(`
         item t7b { page { a = FreeText(label: "x") } }
-        coding t7b { a: correct(a) }`, /Argument 'when': erwartet Bool, gefunden Text/));
+        coding t7b { a: correct(a) }`, /Argument 'when' braucht .*\(Bool\), hier steht .*\(Text\)/));
 
     test('Teilaufgabe braucht Antworten', () => expectError(`
         item t8 { page { a = FreeText(label: "x") } }
@@ -224,27 +225,34 @@ describe('Compiler-Regeln', () => {
             coding ix1 { a: correct(a[1] == "y") }`, /Index nur bei Listen möglich, gefunden Text/);
         await expectError(`
             item ix2 { jobs = Match(rows: ["a"], options: ["x"]) }
-            coding ix2 { j: correct(jobs["1"] == 1) }`, /Index: erwartet Int, gefunden Text/);
+            coding ix2 { j: correct(jobs["1"] == 1) }`, /Index braucht .*\(Int\), hier steht .*\(Text\)/);
     });
 
-    test('Zeit und Medien: Listen, Play, timer und flow; Dauern; Video ohne Untertitel warnt', async () => {
+    test('Zeit und Medien: Play, timer und flow; Dauern; Video ohne Untertitel warnt; feste Abläufe', async () => {
         await expectNoErrors(`
             item hv0 {
-              Listen(src: "https://example.org/a.mp3", plays: 2, prepare: 30s, pause: 10s, finish: 1min)
+              timer(duration: 30s, label: "Lesezeit")
               Play(src: "https://example.org/a.mp3", from: 192s, to: 220s)
               flow(navigation: heard() >= 2)
               a = Gap("x")
               show(when: heard() >= 3) { b = Gap("y") }
             }`);
         await expectError(`
-            item hv1 { Listen(src: "https://example.org/a.mp3", prepare: 30) }`, /Argument 'prepare': erwartet Duration, gefunden Int/);
+            item hv1 { timer(duration: 30, label: "Lesezeit") }`, /Argument 'duration' braucht .*\(Duration\), hier steht .*\(Int\)/);
         const warnings = (await check(`item hv2 { Play(src: "https://example.org/film.mp4") }`)).filter(d => d.severity === 2);
         expect(warnings.map(w => w.message)).toEqual(['Video ohne Untertitel: captions mit einer WebVTT-Datei angeben (für Hörgeschädigte).']);
         expect((await check(`item hv3 { Play(src: "https://example.org/film.mp4", captions: "https://example.org/film.vtt") }`)).filter(d => d.severity === 2)).toEqual([]);
-        const two = (await check(`item hv4 { Listen(src: "https://example.org/a.mp3") Listen(src: "https://example.org/b.mp3") }`)).filter(d => d.severity === 2);
-        expect(two.map(w => w.message)).toEqual(['Mehrere Listen in einer Aufgabe laufen gleichzeitig; je Aufgabe ein fester Ablauf.']);
+        // A fixed schedule is a flow that holds navigation or advances, also inside a component it calls
+        const two = (await check(`
+            component Ablauf(state frei: Bool = false) { flow(navigation: frei) }
+            component Mit() { Ablauf() }
+            item hv4 { Ablauf() Mit() }`)).filter(d => d.severity === 2);
+        expect(two.map(w => w.message).sort()).toEqual([
+            'Eigener fester Ablauf: in Vergleichstests einen festen Ablauf aus einer Bibliothek verwenden, damit er für alle gleich ist.',
+            'Mehrere feste Abläufe in einer Aufgabe laufen gleichzeitig; je Aufgabe einer.'
+        ]);
         const own = (await check(`component Eigen(state frei: Bool = false) { flow(navigation: frei) }`)).filter(d => d.severity === 2);
-        expect(own.map(w => w.message)).toEqual(['Eigener fester Ablauf: in Vergleichstests Listen aus std verwenden, damit er für alle gleich ist.']);
+        expect(own.map(w => w.message)).toEqual(['Eigener fester Ablauf: in Vergleichstests einen festen Ablauf aus einer Bibliothek verwenden, damit er für alle gleich ist.']);
         expect((await check(`component Frist(state over: Bool = false) { flow(locked: over) }`)).filter(d => d.severity === 2)).toEqual([]);
     });
 
@@ -295,14 +303,14 @@ describe('Compiler-Regeln', () => {
         expect(text).toBe('a"b \\ c \\frac');
     });
 
-    test('Geometrie: Punkte setzen, Darstellung, Koordinaten und Kodierfunktionen', async () => {
+    test('Geometrie: Punkte setzen, Darstellung, Koordinaten und Kodierfunktionen der Prelude', async () => {
         await expectNoErrors(`
             component Square(a: Point?, b: Point?): response List<Point?> {
               state c: Point? = none
               state d: Point? = none
               plane(x: -1 .. 7, y: -1 .. 6, grid: 1, x_axis: "", y_axis: "") {
                 polygon(points: [a, b, c, d])
-                segment(from: a, to: c) line(a: a, b: b) right_angle(vertex: b, a: a, b: c)
+                polygon(points: [a, c], closed: false)
                 dot(at: a, label: "A")
                 value(bind: c, min: point(-1, -1), max: point(7, 6), step: 1/2, label: "Punkt C", display: "C")
                 value(bind: d, min: point(-1, -1), max: point(7, 6), step: 1/2, label: "Punkt D", display: "D")
@@ -311,15 +319,26 @@ describe('Compiler-Regeln', () => {
             }
             item geo0 { sq = Square(a: point(1, 1), b: point(4, 1)) }
             coding geo0 {
-              sq: correct(distance(sq[1], point(4, 4)) <= 0.1 and is_right_angle(point(1, 1), point(4, 1), sq[1])
-                and on_line(sq[2], point(1, 1), point(1, 5)) and area([point(1, 1), point(4, 1), sq[1], sq[2]]) == 9
-                and sq[1].x == 4)
+              sq: correct(distance(sq[1], point(4, 4)) <= 0.1 and angle(point(1, 1), point(4, 1), sq[1]) == 90
+                and area([point(1, 1), point(4, 1), sq[1], sq[2]]) == 9 and sq[1].x == 4)
             }`);
     });
 
     test('doppelte Kodierung', () => expectError(`
         item t8d { page { a = Gap(label: "x") } }
         coding t8d { a: correct(a == "1")  a: codes(code(1, when: a == "2")) }`, /'a' ist mehrfach kodiert/));
+
+    test('Schreibweise: Komponenten in PascalCase, Funktionen in snake_case (Hinweis)', async () => {
+        const hints = (await check(`
+            component right_angle_mark() { p "x" }
+            fn Double(x: Int): Int = x * 2
+            component Fine() { p "{double_ok(1)}" }
+            fn double_ok(x: Int): Int = x * 2`)).filter(d => d.severity === 4).map(d => d.message);
+        expect(hints).toEqual([
+            "Komponenten schreibt man in PascalCase, z. B. 'RightAngleMark'; so unterscheiden sie sich von Elementen und Funktionen.",
+            "Funktionen schreibt man in snake_case, z. B. 'double'; PascalCase steht für Komponenten."
+        ]);
+    });
 
     test('Rekursion ist verboten', () => expectError(`
         component A() { B() }
@@ -393,7 +412,7 @@ describe('Compiler-Regeln', () => {
         await expectError(`${items} coding k1 { a: correct(code(1, when: true) == none) }`, /'code' steht in codes/);
         await expectError(`${items} coding k1 { a: codes(code(1, when: a == "x"), a == "y") }`, /In codes\(…\) stehen Codes/);
         await expectError(`${items} coding k1 { a: sum_score(b) }`, /'a' ist eine Antwort; kodiert wird sie mit correct/);
-        await expectError(`${items} coding k1 { total: "viel" }`, /Score: erwartet Rational, gefunden Text/);
+        await expectError(`${items} coding k1 { total: "viel" }`, /Score braucht .*\(Rational\), hier steht .*\(Text\)/);
         await expectError(`${items} coding k1 { a: correct(a == "x") total: sum_score(a) + (if manual("?") then 1 else 0) }`, /'manual' steht nur als Bedingung/);
     });
 
@@ -403,7 +422,7 @@ describe('Compiler-Regeln', () => {
         fn gerade(n: Int): Bool = n / 2 == doppelt(n) / 4
         item f1 { p { "x" } }`);
         await expectError(`fn ohne(x: Int): Int`, /braucht einen Rumpf/);
-        await expectError(`fn falsch(x: Int): Text = x + 1`, /Ergebnis: erwartet Text, gefunden Int/);
+        await expectError(`fn falsch(x: Int): Text = x + 1`, /Ergebnis braucht .*\(Text\), hier steht .*\(Int\)/);
         await expectError(`fn a(x: Int): Int = b(x)
         fn b(x: Int): Int = a(x)`, /Rekursion ist nicht erlaubt: a → b → a/);
         await expectError(`builtin fn geheim(x: Int): Int`, /'builtin' ist der eingebauten Bibliothek vorbehalten/);
@@ -491,7 +510,7 @@ describe('Mediendateien', () => {
         const { createItemServices, loadBuiltinDocuments } = await import('../src/index.js');
         const { NodeFileSystem } = await import('langium/node');
         const { URI } = await import('langium');
-        const services = createItemServices(NodeFileSystem);
+        const services = createItemServices(NodeFileSystem, { libraries: [STD] });
         await loadBuiltinDocuments(services.shared);
         const dir = URI.file(`${__dirname}/fixtures`);
         const doc = services.shared.workspace.LangiumDocumentFactory.fromString(
@@ -593,7 +612,7 @@ describe('Testhefte', () => {
     });
 
     test('Optionen eines Teils werden geprüft', async () => {
-        await expectError(`${ITEMS} booklet t4 { part("p1", time: 20) { b1 } }`, /Argument 'time': erwartet Duration/);
+        await expectError(`${ITEMS} booklet t4 { part("p1", time: 20) { b1 } }`, /Argument 'time' braucht .*\(Duration\??\)/);
         await expectError(`${ITEMS} booklet t5 { part("p1", navigation: backward) { b1 } }`, /backward/);
         await expectError(`${ITEMS} booklet t6 { part("p1", pause: 5min) { b1 } }`, /Parameter 'pause' ist hier nicht bekannt/);
     });
@@ -641,7 +660,7 @@ describe('Robust beim Tippen', () => {
 describe('Punkte in Schulschreibweise', () => {
     test('(x | y) ist ein Punkt, (a + b) bleibt eine Klammer; Koordinaten sind Zahlen', async () => {
         await expectNoErrors(`item pk1 { plane(x: 0 .. 4, y: 0 .. 4) { dot(at: (1 | 2 + 1/2)) polygon(points: [(0 | 0), (4 | 0), ((1 + 1) * 2 | 3)]) } p { (2 + 1) " " (3 | 4).x } }`);
-        await expectError(`item pk2 { plane(x: 0 .. 4) { dot(at: ("a" | 1)) } }`, /x-Koordinate: erwartet Rational/);
+        await expectError(`item pk2 { plane(x: 0 .. 4) { dot(at: ("a" | 1)) } }`, /x-Koordinate braucht .*\(Rational\??\)/);
         await expectError(`item pk3 { p { (1 | 2) + 1 } }`, /Point|Operator/);
     });
 

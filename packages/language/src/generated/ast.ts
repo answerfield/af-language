@@ -59,6 +59,8 @@ export type AfLanguageKeywordNames =
     | "in"
     | "item"
     | "let"
+    | "meta"
+    | "metadata"
     | "none"
     | "not"
     | "on"
@@ -67,6 +69,7 @@ export type AfLanguageKeywordNames =
     | "state"
     | "then"
     | "true"
+    | "use"
     | "{"
     | "|"
     | "}";
@@ -170,7 +173,7 @@ export function isBooleanLiteral(item: unknown): item is BooleanLiteral {
     return reflection.isInstance(item, BooleanLiteral.$type);
 }
 
-export type Callable = Component | ElementDecl | FunctionDecl;
+export type Callable = Component | ElementDecl | FunctionDecl | MetadataDecl;
 
 export const Callable = {
     $type: 'Callable'
@@ -289,11 +292,13 @@ export function isDimensionLiteral(item: unknown): item is DimensionLiteral {
 export interface Document extends langium.AstNode {
     readonly $type: 'Document';
     elements: Array<TopLevelElement>;
+    uses: Array<Use>;
 }
 
 export const Document = {
     $type: 'Document',
-    elements: 'elements'
+    elements: 'elements',
+    uses: 'uses'
 } as const;
 
 export function isDocument(item: unknown): item is Document {
@@ -564,13 +569,45 @@ export function isMemberAccess(item: unknown): item is MemberAccess {
     return reflection.isInstance(item, MemberAccess.$type);
 }
 
-export type Name = 'builtin' | 'element' | 'events' | string;
-
-export function isName(item: unknown): item is Name {
-    return item === 'builtin' || item === 'element' || item === 'events' || (typeof item === 'string' && (/[_a-zA-Z][\w]*/.test(item)));
+export interface MetadataDecl extends langium.AstNode {
+    readonly $container: Document;
+    readonly $type: 'MetadataDecl';
+    name: Name;
+    parameters: Array<Parameter>;
 }
 
-export type NamedElement = Binding | Booklet | CodingRule | Component | ElementDecl | EnumDecl | EnumMember | ForVariable | FunctionDecl | Item | LetDecl | Parameter | StateDecl;
+export const MetadataDecl = {
+    $type: 'MetadataDecl',
+    name: 'name',
+    parameters: 'parameters'
+} as const;
+
+export function isMetadataDecl(item: unknown): item is MetadataDecl {
+    return reflection.isInstance(item, MetadataDecl.$type);
+}
+
+export interface MetaStatement extends langium.AstNode {
+    readonly $container: Booklet | Component | ContentStatement | ForStatement | Item;
+    readonly $type: 'MetaStatement';
+    call: Reference;
+}
+
+export const MetaStatement = {
+    $type: 'MetaStatement',
+    call: 'call'
+} as const;
+
+export function isMetaStatement(item: unknown): item is MetaStatement {
+    return reflection.isInstance(item, MetaStatement.$type);
+}
+
+export type Name = 'builtin' | 'element' | 'events' | 'meta' | 'metadata' | 'use' | string;
+
+export function isName(item: unknown): item is Name {
+    return item === 'builtin' || item === 'element' || item === 'events' || item === 'use' || item === 'metadata' || item === 'meta' || (typeof item === 'string' && (/[_a-zA-Z][\w]*/.test(item)));
+}
+
+export type NamedElement = Binding | Booklet | CodingRule | Component | ElementDecl | EnumDecl | EnumMember | ForVariable | FunctionDecl | Item | LetDecl | MetadataDecl | Parameter | StateDecl;
 
 export const NamedElement = {
     $type: 'NamedElement'
@@ -615,7 +652,7 @@ export function isNumberValue(item: unknown): item is NumberValue {
 }
 
 export interface Parameter extends langium.AstNode {
-    readonly $container: Component | ElementDecl | FunctionDecl | Item;
+    readonly $container: Component | ElementDecl | FunctionDecl | Item | MetadataDecl;
     readonly $type: 'Parameter';
     defaultValue?: Expression;
     isState: boolean;
@@ -678,7 +715,7 @@ export function isRangeExpression(item: unknown): item is RangeExpression {
 }
 
 export interface Reference extends langium.AstNode {
-    readonly $container: Assignment | BinaryExpression | Binding | CodingRule | ContentStatement | ForStatement | FunctionDecl | IfExpression | IndexAccess | LetDecl | ListLiteral | MemberAccess | Parameter | PointLiteral | RangeExpression | ResponseStatement | SetLiteral | StateDecl | UnaryExpression | ValueArgument;
+    readonly $container: Assignment | BinaryExpression | Binding | CodingRule | ContentStatement | ForStatement | FunctionDecl | IfExpression | IndexAccess | LetDecl | ListLiteral | MemberAccess | MetaStatement | Parameter | PointLiteral | RangeExpression | ResponseStatement | SetLiteral | StateDecl | UnaryExpression | ValueArgument;
     readonly $type: 'Reference';
     arguments: Array<Argument>;
     isCall: boolean;
@@ -745,7 +782,7 @@ export function isStateDecl(item: unknown): item is StateDecl {
     return reflection.isInstance(item, StateDecl.$type);
 }
 
-export type Statement = Binding | ChildrenStatement | ContentStatement | ForStatement | LetDecl | ResponseStatement | StateDecl;
+export type Statement = Binding | ChildrenStatement | ContentStatement | ForStatement | LetDecl | MetaStatement | ResponseStatement | StateDecl;
 
 export const Statement = {
     $type: 'Statement'
@@ -770,7 +807,7 @@ export function isStringLiteral(item: unknown): item is StringLiteral {
     return reflection.isInstance(item, StringLiteral.$type);
 }
 
-export type TopLevelElement = Booklet | Coding | Component | ElementDecl | EnumDecl | FunctionDecl | Item;
+export type TopLevelElement = Booklet | Coding | Component | ElementDecl | EnumDecl | FunctionDecl | Item | MetadataDecl;
 
 export const TopLevelElement = {
     $type: 'TopLevelElement'
@@ -831,6 +868,21 @@ export function isUnaryExpression(item: unknown): item is UnaryExpression {
     return reflection.isInstance(item, UnaryExpression.$type);
 }
 
+export interface Use extends langium.AstNode {
+    readonly $container: Document;
+    readonly $type: 'Use';
+    library: Name;
+}
+
+export const Use = {
+    $type: 'Use',
+    library: 'library'
+} as const;
+
+export function isUse(item: unknown): item is Use {
+    return reflection.isInstance(item, Use.$type);
+}
+
 export interface ValueArgument extends langium.AstNode {
     readonly $container: Reference;
     readonly $type: 'ValueArgument';
@@ -888,6 +940,8 @@ export type AfLanguageAstType = {
     LetDecl: LetDecl
     ListLiteral: ListLiteral
     MemberAccess: MemberAccess
+    MetaStatement: MetaStatement
+    MetadataDecl: MetadataDecl
     NamedElement: NamedElement
     NoneLiteral: NoneLiteral
     NumberLiteral: NumberLiteral
@@ -904,6 +958,7 @@ export type AfLanguageAstType = {
     TypeParameter: TypeParameter
     TypeReference: TypeReference
     UnaryExpression: UnaryExpression
+    Use: Use
     ValueArgument: ValueArgument
     Writable: Writable
 }
@@ -1089,6 +1144,11 @@ export class AfLanguageAstReflection extends langium.AbstractAstReflection {
             properties: {
                 elements: {
                     name: Document.elements,
+                    defaultValue: [],
+                    optional: true
+                },
+                uses: {
+                    name: Document.uses,
                     defaultValue: [],
                     optional: true
                 }
@@ -1321,6 +1381,29 @@ export class AfLanguageAstReflection extends langium.AbstractAstReflection {
             },
             superTypes: [Expression.$type]
         },
+        MetaStatement: {
+            name: MetaStatement.$type,
+            properties: {
+                call: {
+                    name: MetaStatement.call
+                }
+            },
+            superTypes: [Statement.$type]
+        },
+        MetadataDecl: {
+            name: MetadataDecl.$type,
+            properties: {
+                name: {
+                    name: MetadataDecl.name
+                },
+                parameters: {
+                    name: MetadataDecl.parameters,
+                    defaultValue: [],
+                    optional: true
+                }
+            },
+            superTypes: [Callable.$type, NamedElement.$type, TopLevelElement.$type]
+        },
         NamedElement: {
             name: NamedElement.$type,
             properties: {
@@ -1507,6 +1590,15 @@ export class AfLanguageAstReflection extends langium.AbstractAstReflection {
                 }
             },
             superTypes: [Expression.$type]
+        },
+        Use: {
+            name: Use.$type,
+            properties: {
+                library: {
+                    name: Use.library
+                }
+            },
+            superTypes: []
         },
         ValueArgument: {
             name: ValueArgument.$type,

@@ -33,14 +33,14 @@ describe('Formatter', () => {
 state shaded: Set<Int> = {}
     group(role: group, label: "x") {
 for i in 1 .. parts { toggle(checked: i in shaded,label: "Teil",
-             on check:   shaded := shaded + {i}) {   sector(i, of: parts)   } }
+             on check:   shaded := shaded + {i}) {   Sector(i, of: parts)   } }
   }
       response size(shaded) }`)).toBe(`component Shade(parts: Int): response Int {
   state shaded: Set<Int> = {}
   group(role: group, label: "x") {
     for i in 1 .. parts {
       toggle(checked: i in shaded,label: "Teil",
-             on check:   shaded := shaded + {i}) { sector(i, of: parts) }
+             on check:   shaded := shaded + {i}) { Sector(i, of: parts) }
     }
   }
   response size(shaded)
@@ -120,6 +120,12 @@ coding fmt2 {
 });
 
 describe('Hover', () => {
+    test('zeigt das Beispiel aus @example als Codeblock', async () => {
+        const text = await hover('item hv0 { x = Ch|oice(label: "a", options: ["b"]) }', '|');
+        expect(text).toContain('Beispiel:\n\n```af\nplanet = Choice(');
+        expect(text).not.toContain('@example');
+    });
+
     test('zeigt den Antworttyp einer Bindung', async () => {
         expect(await hover(`item h1 { page { gr|eater = Choice(label: "a", options: ["1", "2"]) } }`, '|'))
             .toContain('(Antwort in h1) greater: Set<Int>');
@@ -197,22 +203,22 @@ describe('Gliederung', () => {
 });
 
 describe('Arbeitsbereich', () => {
-    test('die Quellen der eingebauten Bibliotheken werden nicht ein zweites Mal geladen', async () => {
+    test('Prelude und die Dateien der Bibliotheken werden nicht ein zweites Mal geladen', async () => {
         const { EmptyFileSystem, URI } = await import('langium');
         const { createItemServices, isLibrarySource } = await import('../src/index.js');
-        const manager = createItemServices(EmptyFileSystem).shared.workspace.WorkspaceManager as unknown as {
+        const { LIBRARY: STD } = await import('@answerfield/stdlib');
+        const libraries = [{ ...STD, path: '/repo/packages/stdlib/std.af' }];
+        const manager = createItemServices(EmptyFileSystem, { libraries }).shared.workspace.WorkspaceManager as unknown as {
             shouldIncludeEntry(entry: { uri: InstanceType<typeof URI>; isFile: boolean; isDirectory: boolean }): boolean
         };
         const file = (path: string) => ({ uri: URI.file(path), isFile: true, isDirectory: false });
         expect(manager.shouldIncludeEntry(file('/repo/packages/language/src/builtin/prelude.af'))).toBe(false);
-        expect(manager.shouldIncludeEntry(file('/repo/stdlib/std.af'))).toBe(false);
+        expect(manager.shouldIncludeEntry(file('/repo/packages/stdlib/std.af'))).toBe(false);
         expect(manager.shouldIncludeEntry(file('/repo/examples/stdlib.af'))).toBe(true);
         expect(manager.shouldIncludeEntry(file('/repo/aufgaben/std.af'))).toBe(true);
         expect(manager.shouldIncludeEntry(file('/repo/aufgaben/prelude.af'))).toBe(true);
-        expect(isLibrarySource('C:\\af\\stdlib\\std.af')).toBe(true);
         expect(isLibrarySource('C:\\af\\packages\\language\\src\\builtin\\prelude.af')).toBe(true);
-        expect(isLibrarySource('/repo/packages/stdlib/std.af')).toBe(true);
-        expect(isLibrarySource('/x/node_modules/@answerfield/stdlib/std.af')).toBe(true);
+        expect(isLibrarySource('/repo/packages/stdlib/std.af')).toBe(false);
         expect(isLibrarySource('/x/node_modules/@answerfield/stdlib/prelude.af')).toBe(false);
     });
 });
